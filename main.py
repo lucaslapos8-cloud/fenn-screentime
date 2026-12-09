@@ -33,6 +33,7 @@ db = store.Store(app)
 ICONS = icons.Icons(app.data_dir)
 HELPER = sites.Helper()
 AUDIO = audio.Audio()
+MEDIA = audio.Media()
 POPUP = popup.Popup(lambda kind, answer, info: app._inbox.put(
     {"type": "limit_answer", "kind": kind, "answer": answer, "info": info}))
 SICONS = sites.SiteIcons(app.data_dir)
@@ -242,6 +243,32 @@ def current_site(fg):
     return site
 
 
+def ensure_app(key, fg, now):
+    """Knows the app (name, path, category) and asks for its icon. An app
+    first seen as a browser window, then recognised as an installed web app
+    (Instagram), gets its own icon and category once."""
+    info = db.apps.get(key)
+    if info is None:
+        db.add_app(key, fg.name, fg.path, now)
+        info = db.apps[key]
+        if fg.aumid:
+            info["aumid"] = fg.aumid
+            db.save_apps()
+    elif fg.path and info.get("path") != fg.path:
+        info["path"] = fg.path
+    if fg.aumid and info.get("aumid") != fg.aumid:
+        info["aumid"] = fg.aumid
+        if info.get("cat") in (None, "Other"):
+            by_name = dict((n.lower(), c) for n, c in store.WEB_APPS.values())
+            info["cat"] = by_name.get((info.get("name") or "").lower(), "Other")
+        ICONS.forget(key)
+        db.save_apps()
+    if fg.aumid:
+        ICONS.request_app(key, fg.aumid)
+    elif fg.path:
+        ICONS.request(key, fg.path)
+
+
 def credit(now, dt, stall, key, fg, site=None):
     day = db.day(R.cur_ds)
     if site:
@@ -254,15 +281,7 @@ def credit(now, dt, stall, key, fg, site=None):
             hs = day["hsites"][time.localtime(now).tm_hour]
             hs[hk] = hs.get(hk, 0.0) + dt
     if fg is not None:
-        info = db.apps.get(key)
-        if info is None:
-            db.add_app(key, fg.name, fg.path, now)
-        elif fg.path and info.get("path") != fg.path:
-            info["path"] = fg.path
-        if fg.aumid:
-            ICONS.request_app(key, fg.aumid)
-        elif fg.path:
-            ICONS.request(key, fg.path)
+        ensure_app(key, fg, now)
     day["total"] += dt
     day["apps"][key] = day["apps"].get(key, 0.0) + dt
     hour = time.localtime(now).tm_hour
@@ -367,12 +386,15 @@ def watch_tick(now, dt, fg, front_key, ignored):
     time; the "watching" switch decides whether lists and totals include it.
     A minimized or covered player (Spotify in the tray) never counts."""
     R.watching = []
-    playing = AUDIO.playing()
-    if not playing:
+    sound = AUDIO.playing()       # exe paths making sound
+    media = MEDIA.playing()       # app ids Windows' media controls call playing (muted too)
+    if not sound and not media:
         return
     found = []
-    for hwnd in winapi.windows_of(playing):
+    for hwnd, path in winapi.app_windows():
         if fg is not None and hwnd == fg.hwnd:
+            continue
+        if path not in sound and not (media and winapi.window_aumid(hwnd) in media):
             continue
         if winapi.visible_fraction(hwnd) < WATCH_VISIBLE:
             continue
@@ -390,12 +412,7 @@ def watch_tick(now, dt, fg, front_key, ignored):
     hour = time.localtime(now).tm_hour
     for info, site in found:
         k = info.key
-        if k not in db.apps:
-            db.add_app(k, info.name, info.path, now)
-            if info.aumid:
-                ICONS.request_app(k, info.aumid)
-            elif info.path:
-                ICONS.request(k, info.path)
+        ensure_app(k, info, now)
         w["apps"][k] = w["apps"].get(k, 0.0) + dt
         if site:
             per = w["sites"].setdefault(k, {})
@@ -1905,6 +1922,7 @@ def on_page_close(msg):
 def on_shutdown(msg):
     HELPER.stop()
     POPUP.close()
+    MEDIA.stop()
     try:
         db.flush()
         db.save_settings()
@@ -2031,7 +2049,9 @@ S["limit_base"] = True
 db.save_settings()
 db.day(R.cur_ds)
 for _k, _info in list(db.apps.items()):
-    if _info.get("path"):
+    if _info.get("aumid"):
+        ICONS.request_app(_k, _info["aumid"])
+    elif _info.get("path") and not _k.startswith("pwa:"):
         ICONS.request(_k, _info["path"])
 R.stamp = scan_stamp()
 app.every(1, tick)

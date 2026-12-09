@@ -183,6 +183,61 @@ class Audio(object):
             time.sleep(1.0)
 
 
+class Media(object):
+    """media.ps1 as a child: app ids Windows' media controls report as
+    playing (muted videos included). playing() never blocks."""
+
+    def __init__(self):
+        import os
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        self.ids = set()
+        self.seen = 0.0
+        self.proc = None
+        self.fails = 0
+        self._args = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                      "-File", os.path.join(here, "media.ps1"), "-Parent", str(os.getpid())]
+        self._subprocess = subprocess
+        self._start()
+
+    def _start(self):
+        try:
+            self.proc = self._subprocess.Popen(self._args, stdin=self._subprocess.DEVNULL,
+                                               stdout=self._subprocess.PIPE, stderr=self._subprocess.DEVNULL,
+                                               creationflags=0x08000000, text=True, encoding="utf-8",
+                                               errors="replace")
+        except OSError:
+            self.proc = None
+            return
+        threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
+
+    def _read(self, proc):
+        try:
+            for line in proc.stdout:
+                parts = line.strip().split("|")
+                if parts and parts[0] == "m":
+                    self.ids = set(p for p in parts[1:] if p)
+                    self.seen = time.monotonic()
+        except (OSError, ValueError):
+            pass
+
+    def playing(self):
+        """App ids playing now (empty when the helper hasn't spoken for a while)."""
+        if self.proc is not None and self.proc.poll() is not None and self.fails < 5:
+            self.fails += 1
+            self._start()
+        if time.monotonic() - self.seen > 15:
+            return set()
+        return set(self.ids)
+
+    def stop(self):
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+
+
 if __name__ == "__main__":
     ole32.CoInitializeEx(None, 0x0)
     print(sorted(audible_now({})))

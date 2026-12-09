@@ -87,8 +87,10 @@ second for it, but only while you are actually using the PC:
   playing in a window you can see, like YouTube in a second window while you
   chat, counts for that app too, and watching it without touching the PC
   counts as screen time. "Playing" means Windows hears sound from that
-  program right now; "you can see it" means at least 40% of the window is
-  uncovered and not minimized, so Spotify playing in the tray never counts.
+  program right now, or Windows' media controls (the ones beside the volume)
+  say it's playing, so a muted video counts too. "You can see it" means at
+  least 40% of the window is uncovered and not minimized, so Spotify playing
+  in the tray never counts.
   Your total still counts each minute once; app times can then add up to
   more than the total, and the Overview says how much was watched. Switch it
   off to count only the window in front. Limits always count only the
@@ -191,7 +193,9 @@ anything.
   Strict, ending the processes left after 5 seconds.
 - `audio.py`: Windows Core Audio sessions on every output device; programs
   whose sound level is above silence (matched by exe path, because browsers
-  play from helper processes). `winapi.visible_fraction()` checks which
+  play from helper processes). `media.ps1` lists the app ids Windows' media
+  controls report as playing (muted included), matched to windows by their
+  AppUserModelID. `winapi.visible_fraction()` checks which
   window is on top at 24 points over a window.
 - `store.py`: day files, categories, periods and aggregation, CSV export.
 - `main.py`: sampling once a second, alerts, the tile and every page.

@@ -166,6 +166,14 @@ class Icons(object):
             self.pending.add(key)
         self.jobs.put((key, exe_path))
 
+    def forget(self, key):
+        """Drops a saved icon so the next request makes it again."""
+        self.failed.discard(key)
+        try:
+            os.remove(self.file(key))
+        except OSError:
+            pass
+
     def request_app(self, key, aumid):
         """An app id (an installed web app): its Start menu icon."""
         self.request(key, "shell:AppsFolder\\" + aumid)

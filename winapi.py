@@ -639,6 +639,25 @@ _sig(u32.IsIconic, [wintypes.HWND], wintypes.BOOL)
 _sig(u32.GetSystemMetrics, [ctypes.c_int], ctypes.c_int)
 
 
+def app_windows():
+    """[(hwnd, lowercase exe path)] for every taskbar-kind window that isn't minimized."""
+    out = []
+
+    def cb(hwnd, lparam):
+        if not u32.IsWindowVisible(hwnd) or u32.IsIconic(hwnd):
+            return True
+        pid = wintypes.DWORD()
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        path = exe_path(pid.value)
+        if path and is_app_window(hwnd):
+            out.append((hwnd, path.lower()))
+        return True
+
+    proc = WNDENUMPROC(cb)
+    u32.EnumWindows(proc, 0)
+    return out
+
+
 def windows_of(paths):
     """Top-level app windows (taskbar kind, not minimized) of programs with these exe paths (lowercase)."""
     paths = set(paths)
