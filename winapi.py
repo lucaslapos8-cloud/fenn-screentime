@@ -1,0 +1,365 @@
+# -*- coding: utf-8 -*-
+"""Screen Time - Windows helpers (ctypes only).
+
+STDOUT is Fenn's protocol channel, so nothing here prints except the
+__main__ debug block at the bottom (never run under Fenn).
+
+foreground() returns None (no window / transient) or an Fg object. The
+desktop and taskbar come back as an Fg whose key is SHELL_KEY ("~shell"),
+which the plugin treats as "ignored".
+"""
+import ctypes
+import ntpath
+import os
+import struct
+import time
+from ctypes import wintypes
+
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+u32 = ctypes.WinDLL("user32", use_last_error=True)
+ver = ctypes.WinDLL("version", use_last_error=True)
+
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+DESKTOP_SWITCHDESKTOP = 0x0100
+MONITOR_DEFAULTTONEAREST = 2
+
+SHELL_KEY = "~shell"
+SHELL_CLASSES = ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd")
+
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+def _sig(fn, argtypes, restype):
+    fn.argtypes = argtypes
+    fn.restype = restype
+
+
+# user32
+_sig(u32.GetForegroundWindow, [], wintypes.HWND)
+_sig(u32.GetWindowThreadProcessId, [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD)
+_sig(u32.GetClassNameW, [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int)
+_sig(u32.GetWindowRect, [wintypes.HWND, ctypes.POINTER(wintypes.RECT)], wintypes.BOOL)
+_sig(u32.MonitorFromWindow, [wintypes.HWND, wintypes.DWORD], wintypes.HANDLE)
+_sig(u32.GetMonitorInfoW, [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)], wintypes.BOOL)
+_sig(u32.GetLastInputInfo, [ctypes.POINTER(LASTINPUTINFO)], wintypes.BOOL)
+_sig(u32.OpenInputDesktop, [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE)
+_sig(u32.CloseDesktop, [wintypes.HANDLE], wintypes.BOOL)
+_sig(u32.EnumChildWindows, [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM], wintypes.BOOL)
+
+# kernel32
+_sig(k32.OpenProcess, [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE)
+_sig(k32.QueryFullProcessImageNameW,
+     [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL)
+_sig(k32.CloseHandle, [wintypes.HANDLE], wintypes.BOOL)
+_sig(k32.GetTickCount, [], wintypes.DWORD)
+
+# version
+_sig(ver.GetFileVersionInfoSizeW, [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD)
+_sig(ver.GetFileVersionInfoW, [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p], wintypes.BOOL)
+_sig(ver.VerQueryValueW,
+     [ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT)],
+     wintypes.BOOL)
+
+
+OVERRIDES = {
+    "chrome.exe": "Google Chrome",
+    "msedge.exe": "Microsoft Edge",
+    "firefox.exe": "Firefox",
+    "brave.exe": "Brave",
+    "code.exe": "VS Code",
+    "explorer.exe": "File Explorer",
+    "windowsterminal.exe": "Terminal",
+    "afterfx.exe": "After Effects",
+    "adobe premiere pro.exe": "Premiere Pro",
+    "photoshop.exe": "Photoshop",
+    "illustrator.exe": "Illustrator",
+    "resolve.exe": "DaVinci Resolve",
+    "blender.exe": "Blender",
+    "discord.exe": "Discord",
+    "spotify.exe": "Spotify",
+    "steam.exe": "Steam",
+    "telegram.exe": "Telegram",
+    "whatsapp.exe": "WhatsApp",
+    "slack.exe": "Slack",
+    "obs64.exe": "OBS Studio",
+    "vlc.exe": "VLC",
+    "notepad.exe": "Notepad",
+    "winword.exe": "Word",
+    "excel.exe": "Excel",
+    "powerpnt.exe": "PowerPoint",
+}
+
+
+class Fg(object):
+    """The foreground app: hwnd, pid, key (lowercase exe name), exe path, friendly name, fullscreen flag."""
+
+    def __init__(self, hwnd, pid, key, path, name, fullscreen):
+        self.hwnd = hwnd
+        self.pid = pid
+        self.key = key
+        self.path = path or ""
+        self.name = name
+        self.fullscreen = fullscreen
+
+
+# ---------------------------------------------------------------- processes
+
+_pid_cache = {}
+
+
+def exe_path(pid):
+    """Full exe path of a process id, or None. Cached 60 s (5 s for failures) because pids get reused."""
+    now = time.time()
+    hit = _pid_cache.get(pid)
+    if hit is not None:
+        ttl = 60.0 if hit[0] else 5.0
+        if now - hit[1] < ttl:
+            return hit[0]
+    path = None
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if h:
+        try:
+            size = wintypes.DWORD(1024)
+            buf = ctypes.create_unicode_buffer(1024)
+            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                path = buf.value
+        finally:
+            k32.CloseHandle(h)
+    if len(_pid_cache) > 256:
+        _pid_cache.clear()
+    _pid_cache[pid] = (path, now)
+    return path
+
+
+def exe_key(path):
+    if not path:
+        return "unknown"
+    base = ntpath.basename(path).lower()
+    return base or "unknown"
+
+
+def _class_name(hwnd):
+    buf = ctypes.create_unicode_buffer(256)
+    n = u32.GetClassNameW(hwnd, buf, 256)
+    return buf.value if n else ""
+
+
+def _uwp_real_path(hwnd, host_pid):
+    """ApplicationFrameHost hosts UWP windows: the real app is a child window owned by another process."""
+    found = []
+
+    def cb(child, lparam):
+        pid = wintypes.DWORD()
+        u32.GetWindowThreadProcessId(child, ctypes.byref(pid))
+        if pid.value and pid.value != host_pid:
+            found.append(pid.value)
+            return False
+        return True
+
+    proc = WNDENUMPROC(cb)  # keep a reference alive for the duration of the call
+    u32.EnumChildWindows(hwnd, proc, 0)
+    for pid in found:
+        p = exe_path(pid)
+        if p:
+            return p
+    return None
+
+
+# ------------------------------------------------------------ friendly names
+
+_name_cache = {}
+
+
+def _stem_name(key):
+    if not key or key == "unknown":
+        return "Unknown app"
+    stem = key[:-4] if key.endswith(".exe") else key
+    if not stem:
+        return "Unknown app"
+    return stem[:1].upper() + stem[1:]
+
+
+def _file_description(path):
+    size = ver.GetFileVersionInfoSizeW(path, None)
+    if not size:
+        return None
+    buf = ctypes.create_string_buffer(size)
+    if not ver.GetFileVersionInfoW(path, 0, size, buf):
+        return None
+    lp = ctypes.c_void_p()
+    n = wintypes.UINT(0)
+    if not ver.VerQueryValueW(buf, "\\VarFileInfo\\Translation", ctypes.byref(lp), ctypes.byref(n)):
+        return None
+    if not lp.value or n.value < 4:
+        return None
+    lang, cp = struct.unpack("<HH", ctypes.string_at(lp.value, 4))
+    sub = "\\StringFileInfo\\%04x%04x\\FileDescription" % (lang, cp)
+    lp = ctypes.c_void_p()
+    n = wintypes.UINT(0)
+    if not ver.VerQueryValueW(buf, sub, ctypes.byref(lp), ctypes.byref(n)):
+        return None
+    if not lp.value or not n.value:
+        return None
+    text = ctypes.wstring_at(lp.value, n.value).rstrip("\0").strip()
+    return text or None
+
+
+# Exe names that many different apps ship under (Chromium browsers are all
+# chrome.exe, Electron apps can be electron.exe, ...). For these the app is
+# told apart by its own FileDescription: Helium's chrome.exe becomes
+# "helium.exe" / "Helium" instead of being counted as Google Chrome.
+SHARED = {"chrome.exe": "google chrome", "electron.exe": None, "java.exe": None, "javaw.exe": None,
+          "app.exe": None, "launcher.exe": None, "client.exe": None, "game.exe": None,
+          "main.exe": None, "start.exe": None, "update.exe": None}
+
+
+def _slug(text):
+    s = "".join(ch for ch in text.lower() if ch.isalnum() or ch in " -_.").strip()
+    return s.replace(" ", "-")[:40]
+
+
+def _description(path):
+    if not path:
+        return None
+    try:
+        return _file_description(path)
+    except Exception:
+        return None
+
+
+_ident_cache = {}
+
+
+def identify(path, key):
+    """-> (key, friendly name) for an exe path. Cached by path."""
+    hit = _ident_cache.get(path or key)
+    if hit is not None:
+        return hit
+    desc = _description(path)
+    if key in SHARED and desc:
+        expected = SHARED[key]
+        if expected is None or expected not in desc.lower():
+            slug = _slug(desc)
+            if slug:
+                key = slug + ".exe"
+    name = OVERRIDES.get(key)
+    if not name and desc:
+        name = desc
+    if not name:
+        name = _stem_name(key)
+    name = name.strip()[:40] or _stem_name(key)
+    if len(_ident_cache) > 512:
+        _ident_cache.clear()
+    _ident_cache[path or key] = (key, name)
+    return key, name
+
+
+def friendly_name(path, key):
+    return identify(path, key)[1]
+
+
+# ------------------------------------------------------------------- state
+
+def foreground():
+    """Foreground window as an Fg, or None when there is none (transient)."""
+    hwnd = u32.GetForegroundWindow()
+    if not hwnd:
+        return None
+    if _class_name(hwnd) in SHELL_CLASSES:
+        return Fg(hwnd, 0, SHELL_KEY, "", "Desktop", False)
+    pid = wintypes.DWORD(0)
+    u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return None
+    path = exe_path(pid.value)
+    key = exe_key(path)
+    if key == "applicationframehost.exe":
+        try:
+            real = _uwp_real_path(hwnd, pid.value)
+        except Exception:
+            real = None
+        if real:
+            path = real
+            key = exe_key(real)
+    key, name = identify(path, key)
+    full = False
+    if key != "explorer.exe":
+        try:
+            full = is_fullscreen(hwnd)
+        except Exception:
+            full = False
+    return Fg(hwnd, pid.value, key, path, name, full)
+
+
+def idle_seconds():
+    li = LASTINPUTINFO()
+    li.cbSize = ctypes.sizeof(LASTINPUTINFO)
+    if not u32.GetLastInputInfo(ctypes.byref(li)):
+        return 0.0
+    ms = (k32.GetTickCount() - li.dwTime) & 0xFFFFFFFF
+    return ms / 1000.0
+
+
+def is_locked(fg=None):
+    """True while the secure desktop is up (lock screen, UAC, Ctrl+Alt+Del)."""
+    h = u32.OpenInputDesktop(0, False, DESKTOP_SWITCHDESKTOP)
+    if not h:
+        return True
+    u32.CloseDesktop(h)
+    return bool(fg is not None and fg.key in ("logonui.exe", "lockapp.exe"))
+
+
+def is_fullscreen(hwnd):
+    r = wintypes.RECT()
+    if not u32.GetWindowRect(hwnd, ctypes.byref(r)):
+        return False
+    hmon = u32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+    if not hmon:
+        return False
+    mi = MONITORINFO()
+    mi.cbSize = ctypes.sizeof(MONITORINFO)
+    if not u32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+        return False
+    m = mi.rcMonitor
+    return r.left <= m.left and r.top <= m.top and r.right >= m.right and r.bottom >= m.bottom
+
+
+def parent_exe_key():
+    """Exe key of the parent process (Fenn itself, normally). Best effort, None on failure."""
+    try:
+        path = exe_path(os.getppid())
+    except Exception:
+        return None
+    if not path:
+        return None
+    return exe_key(path)
+
+
+if __name__ == "__main__":
+    # Quick detection check: run `python winapi.py`, switch windows, stop with Ctrl+C.
+    try:
+        while True:
+            f = foreground()
+            if f is None:
+                shown = "-"
+                full = False
+            else:
+                shown = "%s / %s" % (f.key, f.name)
+                full = f.fullscreen
+            print("fg=%s idle=%.1fs locked=%s fullscreen=%s" % (shown, idle_seconds(), is_locked(f), full))
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass

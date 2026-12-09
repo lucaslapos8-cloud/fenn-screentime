@@ -1,0 +1,620 @@
+# -*- coding: utf-8 -*-
+"""Screen Time - settings, per-day data files, aggregation, CSV export.
+
+No print(): STDOUT is Fenn's protocol channel. Everything read from disk is
+validated, so old or damaged files never crash the plugin.
+"""
+import csv
+import datetime
+import os
+import re
+import time
+
+CATEGORIES = [
+    ("Creative", "#BF5AF2"),
+    ("Productivity", "#0A84FF"),
+    ("Browsing", "#64D2FF"),
+    ("Communication", "#30D158"),
+    ("Entertainment", "#FF375F"),
+    ("Games", "#FF9F0A"),
+    ("Development", "#5E5CE6"),
+    ("Other", "#8E8E93"),
+]
+CAT_NAMES = [c[0] for c in CATEGORIES]
+CAT_COLOR = dict(CATEGORIES)
+
+DEFAULT_IGNORED = {
+    "lockapp.exe", "logonui.exe", "searchhost.exe", "searchapp.exe",
+    "startmenuexperiencehost.exe", "shellexperiencehost.exe", "textinputhost.exe",
+    "dwm.exe", "fenn.exe", "python.exe", "pythonw.exe",
+}
+
+DEFAULT_CATS = {}
+for _cat, _keys in (
+    ("Browsing", ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe"]),
+    ("Creative", ["afterfx.exe", "adobe premiere pro.exe", "photoshop.exe", "illustrator.exe",
+                  "resolve.exe", "blender.exe", "obs64.exe"]),
+    ("Development", ["code.exe", "devenv.exe", "pycharm64.exe", "idea64.exe",
+                     "windowsterminal.exe", "cmd.exe", "powershell.exe"]),
+    ("Communication", ["discord.exe", "telegram.exe", "whatsapp.exe", "slack.exe", "teams.exe",
+                       "ms-teams.exe", "signal.exe", "zoom.exe"]),
+    ("Entertainment", ["spotify.exe", "vlc.exe", "netflix.exe"]),
+    ("Games", ["steam.exe", "epicgameslauncher.exe"]),
+    ("Productivity", ["winword.exe", "excel.exe", "powerpnt.exe", "notepad.exe", "explorer.exe",
+                      "onenote.exe", "outlook.exe"]),
+):
+    for _k in _keys:
+        DEFAULT_CATS[_k] = _cat
+
+WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+MONTHS_FULL = ["January", "February", "March", "April", "May", "June", "July", "August",
+               "September", "October", "November", "December"]
+
+DAY_RE = re.compile(r"^day-(\d{4}-\d{2}-\d{2})\.json$")
+GOAL_FLAG = "__goal__"
+
+
+# ------------------------------------------------------------------ formats
+
+def fmt_dur(sec):
+    """2 h 05 m / 45 m / <1 m / 0 m"""
+    if sec is None or sec <= 0:
+        return "0 m"
+    s = int(sec)
+    if s >= 3600:
+        return "%d h %02d m" % (s // 3600, (s % 3600) // 60)
+    if s >= 60:
+        return "%d m" % (s // 60)
+    return "<1 m"
+
+
+def fmt_short(sec):
+    """Chart labels: 2h, 45m, 1.5h"""
+    if sec is None or sec <= 0:
+        return "0"
+    s = int(round(sec))
+    if s >= 3600:
+        if s % 3600 == 0:
+            return "%dh" % (s // 3600)
+        return "%.1fh" % (s / 3600.0)
+    return "%dm" % max(1, int(round(s / 60.0)))
+
+
+def fmt_compact(sec):
+    """Tiles: 2h 05m / 45m / <1m"""
+    if sec is None or sec <= 0:
+        return "0m"
+    s = int(sec)
+    if s >= 3600:
+        return "%dh %02dm" % (s // 3600, (s % 3600) // 60)
+    if s >= 60:
+        return "%dm" % (s // 60)
+    return "<1m"
+
+
+def fmt_clock(epoch, clock24=True):
+    lt = time.localtime(epoch)
+    if clock24:
+        return "%02d:%02d" % (lt.tm_hour, lt.tm_min)
+    h = lt.tm_hour % 12
+    if h == 0:
+        h = 12
+    return "%d:%02d %s" % (h, lt.tm_min, "AM" if lt.tm_hour < 12 else "PM")
+
+
+# -------------------------------------------------------------------- dates
+
+def to_str(dt):
+    return "%04d-%02d-%02d" % (dt.year, dt.month, dt.day)
+
+
+def to_date(s):
+    try:
+        y, m, dd = str(s).split("-")
+        return datetime.date(int(y), int(m), int(dd))
+    except Exception:
+        return None
+
+
+def today():
+    lt = time.localtime()
+    return datetime.date(lt.tm_year, lt.tm_mon, lt.tm_mday)
+
+
+def today_str():
+    return to_str(today())
+
+
+def ds_of(ts):
+    lt = time.localtime(ts)
+    return "%04d-%02d-%02d" % (lt.tm_year, lt.tm_mon, lt.tm_mday)
+
+
+def short_date(ds):
+    dt = to_date(ds)
+    if dt is None:
+        return str(ds)
+    return "%s %d %s" % (WEEKDAYS[dt.weekday()], dt.day, MONTHS[dt.month - 1])
+
+
+def month_days(y, m):
+    if m == 12:
+        nxt = datetime.date(y + 1, 1, 1)
+    else:
+        nxt = datetime.date(y, m + 1, 1)
+    return (nxt - datetime.date(y, m, 1)).days
+
+
+def period(rng, anchor, week_start=0):
+    """-> (list of date strings in the period, label). rng: day | week | month."""
+    t = today()
+    one = datetime.timedelta(days=1)
+    if rng == "day":
+        dates = [anchor]
+        if anchor == t:
+            label = "Today"
+        elif anchor == t - one:
+            label = "Yesterday"
+        else:
+            label = "%s %d %s" % (WEEKDAYS[anchor.weekday()], anchor.day, MONTHS[anchor.month - 1])
+    elif rng == "week":
+        start = anchor - datetime.timedelta(days=(anchor.weekday() - week_start) % 7)
+        dates = [start + datetime.timedelta(days=i) for i in range(7)]
+        a, b = dates[0], dates[-1]
+        if a.month == b.month:
+            label = "%d \u2013 %d %s" % (a.day, b.day, MONTHS[b.month - 1])
+        else:
+            label = "%d %s \u2013 %d %s" % (a.day, MONTHS[a.month - 1], b.day, MONTHS[b.month - 1])
+    else:
+        first = anchor.replace(day=1)
+        n = month_days(first.year, first.month)
+        dates = [first + datetime.timedelta(days=i) for i in range(n)]
+        label = "%s %d" % (MONTHS_FULL[first.month - 1], first.year)
+    return [to_str(x) for x in dates], label
+
+
+def shift(rng, anchor, step, week_start=0):
+    """Move the anchor by one day / week / month; never beyond the period that contains today."""
+    if rng == "day":
+        new = anchor + datetime.timedelta(days=step)
+    elif rng == "week":
+        new = anchor + datetime.timedelta(days=7 * step)
+    else:
+        m = anchor.month - 1 + step
+        new = datetime.date(anchor.year + m // 12, m % 12 + 1, 1)
+    t = today()
+    first = to_date(period(rng, new, week_start)[0][0])
+    if first is not None and first > t:
+        new = t
+    return new
+
+
+# ----------------------------------------------------------------- cleaning
+
+def _num(x, default=0.0):
+    try:
+        v = float(x)
+    except Exception:
+        return default
+    if v != v or v in (float("inf"), float("-inf")):
+        return default
+    return v
+
+
+def new_day(ds):
+    return {"date": ds, "total": 0.0, "apps": {}, "hours": [0.0] * 24, "switches": 0,
+            "first": None, "last": None, "longest": 0.0, "alerted": [],
+            "happs": [{} for _ in range(24)]}
+
+
+def clean_day(raw, ds):
+    day = new_day(ds)
+    if not isinstance(raw, dict):
+        return day
+    day["total"] = max(0.0, _num(raw.get("total")))
+    apps = raw.get("apps")
+    if isinstance(apps, dict):
+        for k, v in apps.items():
+            v = _num(v)
+            if v > 0:
+                day["apps"][str(k)] = v
+    hours = raw.get("hours")
+    if isinstance(hours, list):
+        for i in range(min(24, len(hours))):
+            day["hours"][i] = max(0.0, _num(hours[i]))
+    day["switches"] = max(0, int(_num(raw.get("switches"))))
+    for f in ("first", "last"):
+        v = raw.get(f)
+        day[f] = _num(v) if v else None
+    day["longest"] = max(0.0, _num(raw.get("longest")))
+    happs = raw.get("happs")
+    if isinstance(happs, list):
+        for i in range(min(24, len(happs))):
+            if isinstance(happs[i], dict):
+                for k, v in happs[i].items():
+                    v = _num(v)
+                    if v > 0:
+                        day["happs"][i][str(k)] = v
+    al = raw.get("alerted")
+    if isinstance(al, list):
+        day["alerted"] = [str(x) for x in al]
+    return day
+
+
+def default_settings():
+    return {
+        "idle_min": 5,
+        "fullscreen_active": True,
+        "paused": False,
+        "goal_min": 0,
+        "week_start": 0,
+        "clock24": True,
+        "color": "fenn",
+        "island": False,
+        "alerts": True,
+        "retention_days": 365,
+        "limits": {},
+        "ignored": sorted(DEFAULT_IGNORED),
+        "ignored_user_edited": False,
+    }
+
+
+def merge_settings(raw):
+    s = default_settings()
+    if not isinstance(raw, dict):
+        return s
+    for k in ("fullscreen_active", "paused", "clock24", "island", "alerts", "ignored_user_edited"):
+        if isinstance(raw.get(k), bool):
+            s[k] = raw[k]
+    if raw.get("idle_min") in (1, 2, 5, 10, 15, 30):
+        s["idle_min"] = raw["idle_min"]
+    gm = raw.get("goal_min")
+    if isinstance(gm, int) and not isinstance(gm, bool) and 0 <= gm <= 1440:
+        s["goal_min"] = gm
+    if raw.get("week_start") in (0, 6):
+        s["week_start"] = raw["week_start"]
+    rd = raw.get("retention_days")
+    if isinstance(rd, int) and not isinstance(rd, bool) and rd >= 0:
+        s["retention_days"] = rd
+    if isinstance(raw.get("color"), str) and raw["color"]:
+        s["color"] = raw["color"]
+    lim = raw.get("limits")
+    if isinstance(lim, dict):
+        for k, v in lim.items():
+            v = int(_num(v))
+            if v > 0:
+                s["limits"][str(k)] = v
+    ign = raw.get("ignored")
+    if isinstance(ign, list):
+        s["ignored"] = sorted(set(str(x).lower() for x in ign))
+    if not s["ignored_user_edited"]:
+        s["ignored"] = sorted(set(s["ignored"]) | DEFAULT_IGNORED)
+    return s
+
+
+# -------------------------------------------------------------------- store
+
+class Store(object):
+    def __init__(self, app):
+        self.app = app
+        self.settings = default_settings()
+        self.apps = {}
+        self.days = {}
+        self.dirty = set()
+
+    # ---- loading / saving
+    def load(self):
+        """Load everything. Returns True when no settings file existed yet (first run)."""
+        raw = self.app.load("settings", None)
+        first_run = not isinstance(raw, dict)
+        merged = merge_settings(raw)
+        self.settings.clear()
+        self.settings.update(merged)
+        self.apps = {}
+        a = self.app.load("apps", {})
+        if isinstance(a, dict):
+            for k, v in a.items():
+                if not isinstance(v, dict):
+                    continue
+                cat = v.get("cat")
+                self.apps[str(k)] = {
+                    "name": str(v.get("name") or ""),
+                    "path": str(v.get("path") or ""),
+                    "cat": cat if cat in CAT_COLOR else DEFAULT_CATS.get(str(k), "Other"),
+                    "first": _num(v.get("first"), 0.0),
+                }
+        self.days = {}
+        try:
+            names = os.listdir(self.app.data_dir)
+        except OSError:
+            names = []
+        for name in names:
+            m = DAY_RE.match(name)
+            if not m:
+                continue
+            ds = m.group(1)
+            if to_date(ds) is None:
+                continue
+            try:
+                raw_day = self.app.load("day-" + ds, None)
+            except Exception:
+                raw_day = None
+            if isinstance(raw_day, dict):
+                self.days[ds] = clean_day(raw_day, ds)
+        self.prune()
+        return first_run
+
+    def save_settings(self):
+        self.app.save("settings", self.settings)
+
+    def save_apps(self):
+        self.app.save("apps", self.apps)
+
+    def save_day(self, ds):
+        day = self.days.get(ds)
+        if day is None:
+            return
+        out = {
+            "date": ds,
+            "total": round(day["total"], 2),
+            "apps": dict((k, round(v, 2)) for k, v in day["apps"].items()),
+            "hours": [round(h, 2) for h in day["hours"]],
+            "switches": int(day["switches"]),
+            "first": day["first"],
+            "last": day["last"],
+            "longest": round(day["longest"], 2),
+            "alerted": list(day["alerted"]),
+            "happs": [dict((k, round(v, 1)) for k, v in h.items() if v >= 0.05) for h in day["happs"]],
+        }
+        self.app.save("day-" + ds, out)
+
+    def flush(self):
+        """Write every changed day file."""
+        for ds in sorted(self.dirty):
+            self.save_day(ds)
+        self.dirty.clear()
+
+    def day(self, ds):
+        day = self.days.get(ds)
+        if day is None:
+            day = new_day(ds)
+            self.days[ds] = day
+        return day
+
+    def mark(self, ds):
+        self.dirty.add(ds)
+
+    def day_total(self, ds):
+        day = self.days.get(ds)
+        return day["total"] if day else 0.0
+
+    def prune(self):
+        """Delete day files older than the retention setting (0 = keep forever)."""
+        keep = self.settings.get("retention_days", 365)
+        if not keep:
+            return
+        cutoff = today() - datetime.timedelta(days=keep)
+        for ds in list(self.days.keys()):
+            dt = to_date(ds)
+            if dt is not None and dt < cutoff:
+                self._remove_day_file(ds)
+                self.days.pop(ds, None)
+                self.dirty.discard(ds)
+
+    def _remove_day_file(self, ds):
+        try:
+            os.remove(os.path.join(self.app.data_dir, "day-%s.json" % ds))
+        except OSError:
+            pass
+
+    def wipe(self):
+        """Delete all day files and apps.json. Settings stay."""
+        try:
+            names = os.listdir(self.app.data_dir)
+        except OSError:
+            names = []
+        for name in names:
+            if DAY_RE.match(name) or name == "apps.json":
+                try:
+                    os.remove(os.path.join(self.app.data_dir, name))
+                except OSError:
+                    pass
+        self.days.clear()
+        self.apps.clear()
+        self.dirty.clear()
+
+    # ---- apps
+    def name_of(self, key):
+        info = self.apps.get(key)
+        if info and info.get("name"):
+            return info["name"]
+        if not key or key == "unknown":
+            return "Unknown app"
+        stem = key[:-4] if key.endswith(".exe") else key
+        return stem[:1].upper() + stem[1:] if stem else "Unknown app"
+
+    def cat_of(self, key):
+        info = self.apps.get(key)
+        if info and info.get("cat") in CAT_COLOR:
+            return info["cat"]
+        return DEFAULT_CATS.get(key, "Other")
+
+    def add_app(self, key, name, path, now):
+        self.apps[key] = {"name": name, "path": path or "",
+                          "cat": DEFAULT_CATS.get(key, "Other"), "first": now}
+        self.save_apps()
+
+    def set_category(self, key, cat):
+        if cat not in CAT_COLOR:
+            return
+        info = self.apps.get(key)
+        if info is None:
+            info = {"name": self.name_of(key), "path": "", "cat": cat, "first": time.time()}
+            self.apps[key] = info
+        info["cat"] = cat
+        self.save_apps()
+
+    # ---- queries
+    def earliest(self):
+        best = None
+        for ds, day in self.days.items():
+            if day["total"] > 0 and (best is None or ds < best):
+                best = ds
+        return best
+
+    def move(self, rng, anchor, step, week_start=0):
+        """Shift the anchor; going back stops at the period holding the oldest data."""
+        new = shift(rng, anchor, step, week_start)
+        if step < 0:
+            first = self.earliest()
+            if first is None:
+                return anchor
+            if period(rng, new, week_start)[0][-1] < first:
+                return anchor
+        return new
+
+    def top_app(self, ds):
+        day = self.days.get(ds)
+        if not day or not day["apps"]:
+            return None
+        key = max(day["apps"].items(), key=lambda kv: kv[1])[0]
+        return key
+
+    def app_seconds(self, key, dates):
+        tot = 0.0
+        for ds in dates:
+            day = self.days.get(ds)
+            if day:
+                tot += day["apps"].get(key, 0.0)
+        return tot
+
+    def app_series(self, key, dates):
+        out = []
+        for ds in dates:
+            day = self.days.get(ds)
+            out.append(day["apps"].get(key, 0.0) if day else 0.0)
+        return out
+
+    def aggregate(self, dates):
+        total = 0.0
+        apps = {}
+        cats = {}
+        hours = [0.0] * 24
+        hour_cats = [{} for _ in range(24)]
+        per_day = []
+        days_with = 0
+        switches = 0
+        longest = 0.0
+        first_epoch = None
+        first_min = None
+        busiest = None
+        for ds in dates:
+            day = self.days.get(ds)
+            if day is None or day["total"] <= 0:
+                per_day.append((ds, 0.0, {}))
+                continue
+            days_with += 1
+            t = day["total"]
+            total += t
+            dcats = {}
+            for k, v in day["apps"].items():
+                apps[k] = apps.get(k, 0.0) + v
+                c = self.cat_of(k)
+                dcats[c] = dcats.get(c, 0.0) + v
+                cats[c] = cats.get(c, 0.0) + v
+            for i in range(24):
+                hours[i] += day["hours"][i]
+                known = 0.0
+                for k, v in day["happs"][i].items():
+                    c = self.cat_of(k)
+                    hour_cats[i][c] = hour_cats[i].get(c, 0.0) + v
+                    known += v
+                if day["hours"][i] - known > 1.0:  # days saved before per-hour apps existed
+                    hour_cats[i]["Other"] = hour_cats[i].get("Other", 0.0) + day["hours"][i] - known
+            per_day.append((ds, t, dcats))
+            switches += day["switches"]
+            if day["longest"] > longest:
+                longest = day["longest"]
+            fe = day["first"]
+            if fe:
+                lt = time.localtime(fe)
+                mins = lt.tm_hour * 60 + lt.tm_min
+                if first_min is None or mins < first_min:
+                    first_min = mins
+                if first_epoch is None or fe < first_epoch:
+                    first_epoch = fe
+            if busiest is None or t > busiest[1]:
+                busiest = (ds, t)
+        return {
+            "total": total,
+            "apps": apps,
+            "cats": cats,
+            "hours": hours,
+            "hour_cats": hour_cats,
+            "per_day": per_day,
+            "days_with_data": days_with,
+            "switches": switches,
+            "longest": longest,
+            "first_min_time_of_day": first_min,
+            "first_epoch": first_epoch,
+            "busiest_day": busiest,
+        }
+
+    def compare(self, rng, anchor, dates, agg, week_start=0):
+        """-> (text, direction) with direction "up" | "down" | None. Empty text hides the line."""
+        if rng == "day":
+            base = []
+            d0 = to_date(dates[0])
+            for i in range(1, 8):
+                day = self.days.get(to_str(d0 - datetime.timedelta(days=i)))
+                if day and day["total"] > 0:
+                    base.append(day["total"])
+            if not base or agg["total"] <= 0:
+                return "", None
+            avg = sum(base) / len(base)
+            diff = (agg["total"] - avg) / avg
+            if abs(diff) < 0.03:
+                return "", None
+            pct = int(round(abs(diff) * 100))
+            if diff > 0:
+                return "%d%% more than usual" % pct, "up"
+            return "%d%% less than usual" % pct, "down"
+        if agg["days_with_data"] <= 0:
+            return "", None
+        cur = agg["total"] / agg["days_with_data"]
+        prev_anchor = shift(rng, anchor, -1, week_start)
+        if prev_anchor == anchor:
+            return "", None
+        pagg = self.aggregate(period(rng, prev_anchor, week_start)[0])
+        if pagg["days_with_data"] <= 0:
+            return "", None
+        pavg = pagg["total"] / pagg["days_with_data"]
+        if pavg <= 0:
+            return "", None
+        diff = (cur - pavg) / pavg
+        if abs(diff) < 0.03:
+            return "About the same as last %s" % ("week" if rng == "week" else "month"), None
+        pct = int(round(abs(diff) * 100))
+        unit = "week" if rng == "week" else "month"
+        if diff > 0:
+            return "%d%% more than last %s" % (pct, unit), "up"
+        return "%d%% less than last %s" % (pct, unit), "down"
+
+    # ---- export
+    def export_csv(self):
+        """Write all stored days to <Downloads>/ScreenTime-export-YYYYMMDD.csv. Returns (path, folder)."""
+        folder = os.path.join(os.path.expanduser("~"), "Downloads")
+        os.makedirs(folder, exist_ok=True)
+        t = today()
+        path = os.path.join(folder, "ScreenTime-export-%04d%02d%02d.csv" % (t.year, t.month, t.day))
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f)
+            w.writerow(["date", "app", "exe", "category", "seconds"])
+            for ds in sorted(self.days.keys()):
+                day = self.days[ds]
+                for k, v in sorted(day["apps"].items(), key=lambda kv: -kv[1]):
+                    if v < 0.5:
+                        continue
+                    w.writerow([ds, self.name_of(k), k, self.cat_of(k), int(round(v))])
+        return path, folder

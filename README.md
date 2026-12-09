@@ -1,0 +1,126 @@
+# Screen Time for Fenn
+
+How long you actively use this PC, per app, with graphs like the phone's
+Screen Time: today's hours, the week and the month stacked by category,
+your most used apps with their own icons, a daily goal and per-app limits.
+
+## Contents
+
+- [What it does](#what-it-does)
+- [What counts as screen time](#what-counts-as-screen-time)
+- [Settings](#settings)
+- [Known limits](#known-limits)
+- [Privacy and network](#privacy-and-network)
+- [How it works (for developers)](#how-it-works-for-developers)
+- [Requirements and install](#requirements-and-install)
+- [Changelog](#changelog)
+
+## What it does
+
+- **Tile:** today's screen time and the app you used most. With a daily
+  goal, a ring fills up (orange once you pass it). Works in every tile
+  size; the large tile adds today's hours as a mini chart.
+- **Overview:** Day, Week or Month, with arrows to go back in time.
+  - **Day:** total screen time, 24 hourly bars stacked by category, and
+    how it compares with your usual day.
+  - **Week / Month:** the daily average (and the total), a bar per day
+    stacked by category with an average line, compared with the previous
+    week or month. Click a bar to open that day.
+  - Top categories under the chart, a category donut, the first activity,
+    longest session, app switches (or busiest day and active days), and
+    your most used apps.
+- **Apps:** every app you used in the period with its icon, time and
+  category. Click one for its last 14 days, today, this week and its daily
+  average; change its category (history follows), set a daily limit or
+  stop counting it.
+- **Limits:** a daily goal (1 to 8 hours) and per-app limits, with progress
+  bars. Reaching one shows a warning badge on Fenn's island and opens this
+  page once. Limits notify; they never block apps.
+
+## What counts as screen time
+
+Once a second the plugin looks at the app in the foreground and counts that
+second for it, but only while you are actually using the PC:
+
+- **Idle:** time counts until there has been no keyboard or mouse input for
+  5 minutes (1 to 30 in Settings).
+- **Fullscreen:** a video or game in fullscreen keeps counting without input
+  (can be switched off).
+- **Locked, asleep:** nothing counts while the PC is locked or asleep; a
+  single step never adds more than 2.5 seconds, so sleep and clock jumps add
+  nothing.
+- **Not counted:** the desktop, taskbar, Start, search, the lock screen and
+  Fenn itself, plus any app you choose to ignore.
+- **Apps** are told apart by their program file and named from it. Browsers
+  that all ship a `chrome.exe` (Helium, Brave builds, ...) are kept apart by
+  the name the program gives itself.
+
+## Settings
+
+**Tracking:** idle limit · keep counting in fullscreen · pause tracking (also
+the pause button in the page header).
+**Display:** week starts on Monday or Sunday · 24-hour clock · accent color
+(Fenn's own or any other).
+**Alerts:** alert on limits and the goal · goal progress ring on Fenn's island.
+**Ignored apps:** apps you stopped counting, with a button to count them again.
+**Data:** keep history for 90 days, a year or forever · **Export CSV** (to
+Downloads) · **Delete all data** (click twice).
+
+## Known limits
+
+- Screen Time only counts while Fenn is running. Time before Fenn starts,
+  or after it is closed, is not recorded.
+- A video in a window (not fullscreen) with no keyboard or mouse input stops
+  counting after the idle limit.
+- Apps are counted by program, not by website or document: all your browsing
+  in a browser counts as that browser.
+- Store apps hosted by Windows' ApplicationFrameHost are recognised by their
+  own program where Windows allows it.
+
+## Privacy and network
+
+- **No network at all.** The plugin never connects anywhere.
+- Only the program name of the foreground app is used. Window titles,
+  keystrokes, screenshots and the clipboard are never read or stored.
+- Everything is in the plugin's data folder (`FENN_DATA_DIR`):
+  `settings.json`, `apps.json` (name, program path and category of each
+  app), one `day-YYYY-MM-DD.json` per day, and `icons\` (each app's icon,
+  read from its program file once).
+
+## How it works (for developers)
+
+- `winapi.py` (ctypes): the foreground window's process and program,
+  ApplicationFrameHost children for Store apps, idle time (`GetLastInputInfo`),
+  the lock screen (`OpenInputDesktop`), fullscreen windows, and app names from
+  the program's version info. `python winapi.py` prints what it sees once a
+  second, to check detection without Fenn.
+- `icons.py`: the shell's icon for each program (`IShellItemImageFactory`),
+  saved as PNG on a background thread.
+- `store.py`: day files, categories, periods and aggregation, CSV export.
+- `main.py`: sampling once a second, alerts, the tile and every page.
+  Charts are drawn on Fenn canvases that remember their clickable areas
+  (`draw.py`).
+- Day files are written every 30 seconds while something changed, and when
+  Fenn quits.
+
+## Requirements and install
+
+- Windows 10 or 11
+- Python 3.8+ (Fenn offers to download it if it's missing), standard library only
+
+Use **Install in Fenn** on the marketplace listing, or by hand:
+
+```powershell
+git clone https://github.com/lucaslapos8-cloud/fenn-screentime.git "$env:APPDATA\Fenn\plugins\screentime"
+```
+
+## License
+
+MIT, see [LICENSE](LICENSE). `fenn.py` is Fenn's plugin helper (MIT, © The
+Nook contributors).
+
+## Changelog
+
+**1.0.0**
+- First release: day, week and month graphs by category, app icons, app
+  details, daily goal and app limits, CSV export.

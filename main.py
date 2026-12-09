@@ -1,0 +1,1390 @@
+# -*- coding: utf-8 -*-
+"""Screen Time - Fenn plugin.
+
+Tracks how long you actively use this PC, per app, and shows iOS-style graphs.
+STDOUT is Fenn's protocol channel: never print() in this file.
+"""
+import datetime
+import os
+import re
+import sys
+import time
+import traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import fenn
+import draw as d
+import icons
+import store
+import winapi
+
+for _stream in (sys.stdout, sys.stdin):  # Fenn talks UTF-8; app names can be in any language
+    try:
+        _stream.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
+
+app = fenn.Plugin()
+db = store.Store(app)
+ICONS = icons.Icons(app.data_dir)
+FIRST_RUN = db.load()
+S = db.settings  # mutated in place, never reassigned
+
+SIDE_W = 150
+GAP = 12
+RANGES = ["day", "week", "month"]
+IDLE_CHOICES = [1, 2, 5, 10, 15, 30]
+GOAL_CHOICES = [0, 60, 120, 180, 240, 360, 480]
+LIMIT_CHOICES = [0, 15, 30, 60, 120, 180, 240]
+RETENTION_CHOICES = [90, 365, 0]
+NICE = [15, 30, 60, 120, 180, 240, 360, 480, 600, 720, 960, 1440]
+GRID_STEP = {15: 5, 30: 15, 60: 30, 120: 60, 180: 60, 240: 120, 360: 120,
+             480: 240, 600: 300, 720: 360, 960: 480, 1440: 720}
+COLORS = [("fenn", None), ("blue", "#0A84FF"), ("purple", "#BF5AF2"), ("pink", "#FF375F"),
+          ("orange", "#FF9F0A"), ("green", "#30D158"), ("teal", "#64D2FF"), ("yellow", "#FFD60A")]
+SHOWN = 60
+VIEWS = ("overview", "apps", "limits", "settings")
+NAV_ITEMS = [("overview", "Overview", "house"),
+             ("apps", "Apps", "squares-four"),
+             ("limits", "Limits", "hourglass-medium")]
+NAV_BOTTOM = ("settings", "Settings", "gear-six")
+SKIP_PARENTS = ("python.exe", "pythonw.exe", "cmd.exe", "powershell.exe", "unknown")
+
+
+class Runtime(object):
+    pass
+
+
+R = Runtime()
+R.page_w = 640
+R.page_h = 430
+R.tile_w = 104
+R.tile_h = 36
+R.tile_size = "wide"
+R.view = "overview"
+R.rng = "day"
+R.anchor = store.today()
+R.app_key = None
+R.notice = ""
+R.notice_until = 0.0
+R.armed_until = 0.0
+R.hex_gen = 0
+R.page_sent = False
+R.last_draw = 0.0
+R.last_tile = 0.0
+R.last_flush = time.monotonic()
+R.state = "idle"
+R.cur_key = None
+R.last_mono = time.monotonic()
+R.last_key = None
+R.grace = 0.0
+R.run = 0.0
+R.gap = 0.0
+R.cur_ds = store.today_str()
+R.alerts = []
+R.glyph_until = 0.0
+R.badge = None
+R.err_seen = {}
+R.stamp = {}
+
+canvases = {}
+
+
+# ------------------------------------------------------------------ helpers
+
+def log_err(where):
+    """Log the last line of the current traceback, at most once a minute per distinct error."""
+    try:
+        msg = traceback.format_exc().strip().splitlines()[-1]
+    except Exception:
+        msg = "error"
+    key = where + msg
+    now = time.monotonic()
+    if now - R.err_seen.get(key, -999.0) < 60.0:
+        return
+    R.err_seen[key] = now
+    try:
+        app.log("%s: %s" % (where, msg), "error")
+    except Exception:
+        try:
+            sys.stderr.write("%s: %s\n" % (where, msg))
+        except Exception:
+            pass
+
+
+def cw():
+    return max(300, R.page_w - SIDE_W - GAP - 12)
+
+
+def hex6(s):
+    if not isinstance(s, str):
+        return None
+    t = s.strip().lstrip("#")
+    if len(t) == 3:
+        t = "".join(ch * 2 for ch in t)
+    if re.match(r"^[0-9a-fA-F]{6}$", t):
+        return "#" + t.upper()
+    return None
+
+
+def accent():
+    c = S.get("color", "fenn")
+    if c == "fenn":
+        return app.accent
+    for name, hx in COLORS:
+        if name == c and hx:
+            return hx
+    return hex6(c) or app.accent
+
+
+def nearest_index(choices, value):
+    best = 0
+    for i, c in enumerate(choices):
+        if abs(c - value) < abs(choices[best] - value):
+            best = i
+    return best
+
+
+def nice_max(minutes):
+    for v in NICE:
+        if minutes <= v:
+            return v
+    return NICE[-1]
+
+
+def T(text, size="body", color=None, bold=False):
+    kw = {"size": size}
+    if color:
+        kw["color"] = color
+    if bold:
+        kw["bold"] = True
+    return fenn.text(text, **kw)
+
+
+def label_text(text):
+    return T(text, "small", "dim")
+
+
+def section_title(text):
+    return T(text, "body", None, True)
+
+
+def text_block(text, w, color="dim"):
+    lines = d.wrap(text, 12, w - 24)
+    return fenn.column([T(line, "small", color) for line in lines], gap=2, align="start")
+
+
+def reg(cv, cid):
+    """Register a clickable canvas under its id and return its node."""
+    canvases[cid] = cv
+    return cv.node(id=cid)
+
+
+def set_notice(text, seconds=8.0):
+    R.notice = text
+    R.notice_until = time.monotonic() + seconds
+
+
+def viewing_today(dates):
+    return store.today_str() in dates
+
+
+# ----------------------------------------------------------------- tracking
+
+def roll_date(now):
+    ds = store.ds_of(now)
+    if ds == R.cur_ds:
+        return
+    old = R.cur_ds
+    db.flush()
+    R.cur_ds = ds
+    R.alerts = []
+    db.prune()
+    db.day(ds)
+    if store.to_str(R.anchor) == old:
+        R.anchor = store.today()
+
+
+def credit(now, dt, stall, key, fg):
+    day = db.day(R.cur_ds)
+    if fg is not None:
+        info = db.apps.get(key)
+        if info is None:
+            db.add_app(key, fg.name, fg.path, now)
+        elif fg.path and info.get("path") != fg.path:
+            info["path"] = fg.path
+        if fg.path:
+            ICONS.request(key, fg.path)
+    day["total"] += dt
+    day["apps"][key] = day["apps"].get(key, 0.0) + dt
+    hour = time.localtime(now).tm_hour
+    day["hours"][hour] += dt
+    day["happs"][hour][key] = day["happs"][hour].get(key, 0.0) + dt
+    if R.last_key is not None and key != R.last_key:
+        day["switches"] += 1
+    R.last_key = key
+    if day["first"] is None:
+        day["first"] = now
+    day["last"] = now
+    # longest continuous run: inactive time (or an uncredited stall) of 2 min ends it
+    if stall > 0:
+        R.gap += stall
+    if R.gap >= 120.0:
+        R.run = 0.0
+    R.gap = 0.0
+    R.run += dt
+    if R.run > day["longest"]:
+        day["longest"] = R.run
+    db.mark(R.cur_ds)
+    check_alerts(day, key)
+
+
+def no_credit(dt, stall):
+    R.gap += dt + stall
+    if R.gap >= 120.0:
+        R.run = 0.0
+
+
+def sample():
+    now = time.time()
+    mono = time.monotonic()
+    raw = mono - R.last_mono
+    R.last_mono = mono
+    if raw < 0:
+        raw = 0.0
+    dt = min(raw, 2.5)  # sleep, hibernation, stalls and clock jumps are never credited
+    stall = raw - dt
+    roll_date(now)
+    if S["paused"]:
+        R.state = "paused"
+        R.cur_key = None
+        return
+    fg = winapi.foreground()
+    locked = winapi.is_locked(fg)
+    idle = winapi.idle_seconds()
+    ignored = set(S["ignored"])
+    active = False
+    key = None
+    if locked:
+        R.state = "locked"
+        R.grace = 0.0
+    elif fg is None:
+        # transient gap (Alt+Tab): keep crediting the previous app for up to 3 s
+        if idle < 10.0 and R.last_key is not None and R.grace < 3.0:
+            R.grace += dt
+            active = True
+            key = R.last_key
+            R.state = "active"
+        else:
+            R.state = "idle"
+    else:
+        R.grace = 0.0
+        key = fg.key
+        if key == winapi.SHELL_KEY or key in ignored:
+            R.state = "ignored"
+        elif idle < S["idle_min"] * 60 or (S["fullscreen_active"] and fg.fullscreen):
+            active = True
+            R.state = "active"
+        else:
+            R.state = "idle"
+    if active:
+        R.cur_key = key
+        credit(now, dt, stall, key, fg)
+    else:
+        R.cur_key = None
+        no_credit(dt, stall)
+
+
+# ------------------------------------------------------------ alerts / badge
+
+def clear_flag(flag):
+    day = db.day(R.cur_ds)
+    if flag in day["alerted"]:
+        day["alerted"].remove(flag)
+        db.mark(R.cur_ds)
+
+
+def check_alerts(day, key):
+    fired = []
+    lim = S["limits"].get(key, 0)
+    if lim and day["apps"].get(key, 0.0) >= lim * 60 and key not in day["alerted"]:
+        day["alerted"].append(key)
+        fired.append("%s reached its limit of %s" % (db.name_of(key), store.fmt_dur(lim * 60)))
+    goal = S["goal_min"]
+    if goal and day["total"] >= goal * 60 and store.GOAL_FLAG not in day["alerted"]:
+        day["alerted"].append(store.GOAL_FLAG)
+        fired.append("Daily goal of %s reached" % store.fmt_dur(goal * 60))
+    for text in fired:
+        fire_alert(text)
+
+
+def fire_alert(text):
+    if not S["alerts"]:
+        return
+    R.alerts.append(text)
+    del R.alerts[:-5]
+    R.glyph_until = time.monotonic() + 600.0
+    update_badge()
+    try:
+        app.show()
+    except Exception:
+        log_err("show")
+
+
+def desired_badge():
+    if time.monotonic() < R.glyph_until:
+        return ("glyph", "warning")
+    goal = S["goal_min"]
+    if S["island"] and goal > 0 and R.state == "active":
+        p = min(1.0, db.day_total(R.cur_ds) / (goal * 60.0))
+        return ("ring", int(round(p * 50)))
+    return None
+
+
+def update_badge():
+    want = desired_badge()
+    if want == R.badge:
+        return
+    R.badge = want
+    try:
+        if want is None:
+            app.clear_badge()
+        elif want[0] == "glyph":
+            app.badge_glyph(want[1])
+        else:
+            app.badge_ring(want[1] / 50.0)
+    except Exception:
+        log_err("badge")
+
+
+# -------------------------------------------------------------------- views
+
+def status_chip():
+    st = R.state
+    if st == "paused":
+        return "Paused", d.ORANGE
+    if st == "locked":
+        return "Locked", d.GREY
+    if st == "ignored":
+        return "Not counted", d.GREY
+    if st == "active":
+        name = db.name_of(R.cur_key) if R.cur_key else ""
+        return ("Tracking \u00b7 " + name if name else "Tracking"), d.GREEN
+    return "Idle", d.YELLOW
+
+
+def controls(label):
+    return fenn.row([
+        fenn.chips("range", ["Day", "Week", "Month"], RANGES.index(R.rng)),
+        fenn.button("prev", icon="caret-left", tooltip="Previous"),
+        fenn.button("next", icon="caret-right", tooltip="Next"),
+        T(label, "body", None, True),
+    ], gap=8, align="center")
+
+
+def build_hero(w, dates, agg):
+    """iOS-style headline: Day shows the total, Week and Month the daily average."""
+    h = 104
+    cv = d.Canvas(w, h)
+    d.panel(cv, 0, 0, w, h, app.dark)
+    if R.rng == "day":
+        caption = "Screen time"
+        big = agg["total"]
+    else:
+        caption = "Daily average"
+        big = agg["total"] / agg["days_with_data"] if agg["days_with_data"] else 0.0
+    big_txt = store.fmt_dur(big)
+    cv.label(16, 20, caption, size=11, color="dim")
+    cv.label(16, 48, big_txt, size=30, color="text", bold=True)
+    right = w - 16
+    if R.rng != "day" and agg["total"] > 0:
+        tot = store.fmt_dur(agg["total"])
+        cv.label(right, 44, "Total", size=10.5, color="faint", anchor="end")
+        cv.label(right, 60, tot, size=13, color="text", anchor="end", bold=True)
+    text, direction = db.compare(R.rng, R.anchor, dates, agg, S["week_start"])
+    if text:
+        text = d.fit(text, 11.5, w - 60)
+        if direction:
+            col = d.ORANGE if direction == "up" else d.GREEN
+            pw = 28 + d.tw(text, 11.5) + 12
+            cv.rect(16, 72, pw, 22, fill=d.alpha(col, 0.16), radius=11)
+            cv.glyph(29, 83, "arrow-up" if direction == "up" else "arrow-down", size=12, color=col)
+            cv.label(42, 83, text, size=11.5, color="text")
+        else:
+            cv.label(16, 83, text, size=11.5, color="dim")
+    if viewing_today(dates):
+        label, col = status_chip()
+        room = max(60.0, w - 32 - d.tw(big_txt, 30, True) - 24 - 26)
+        label = d.fit(label, 11, room)
+        pw = 26 + d.tw(label, 11) + 10
+        x = right - pw
+        cv.rect(x, 9, pw, 22, fill=d.alpha(col, 0.16), radius=11)
+        cv.circle(x + 12, 20, 4, fill=col)
+        cv.label(x + 22, 20, label, size=11, color="text")
+    return cv
+
+
+def draw_grid(cv, w, x0, x1, top, bot, ymax):
+    """Baseline, 2-3 grid lines and right-hand axis labels. Returns the plot height."""
+    rim = d.glass(app.dark)[1]
+    ph = float(bot - top)
+    step = GRID_STEP.get(ymax, max(1, ymax // 2))
+    cv.line([(x0, bot), (x1, bot)], color=rim, width=1)
+    v = step
+    while v <= ymax:
+        y = bot - ph * v / float(ymax)
+        cv.line([(x0, y), (x1, y)], color=rim, width=1)
+        cv.label(w - 10, y, store.fmt_short(v * 60), size=10, color="faint", anchor="end")
+        v += step
+    cv.label(w - 10, bot, "0", size=10, color="faint", anchor="end")
+    return ph
+
+
+def stacked_bar(cv, bx, barw, bot, parts, radius=4):
+    """parts: [(colour, pixel height)] bottom-up. Only the top of the bar is rounded."""
+    total_h = sum(p[1] for p in parts)
+    top_c, top_h = parts[-1]
+    lower_h = total_h - top_h
+    rr = max(0.0, min(radius, barw / 2.0, top_h))
+    ext = min(rr, lower_h)
+    cv.rect(bx, bot - total_h, barw, top_h + ext, fill=top_c, radius=rr)
+    y = bot
+    for c, hh in parts[:-1]:
+        y -= hh
+        cv.rect(bx, y, barw, hh, fill=c, radius=0)
+
+
+def cat_parts(cats, tot, full):
+    """[(colour, pixel height)] bottom-up in category order for a bar of `full` px."""
+    parts = []
+    for c in store.CAT_NAMES:
+        sec = cats.get(c, 0.0)
+        if sec > 0 and tot > 0:
+            parts.append((store.CAT_COLOR[c], max(1.0, full * sec / tot)))
+    return parts
+
+
+def chart_legend(cv, w, y, cats):
+    """Top categories under the chart, like iOS: colour name over the time."""
+    items = sorted([(c, v) for c, v in cats.items() if v >= 30], key=lambda kv: -kv[1])[:3]
+    if not items:
+        return
+    col_w = (w - 28) / 3.0
+    for i, (c, v) in enumerate(items):
+        x = 14 + i * col_w
+        cv.label(x, y, d.fit(c, 11.5, col_w - 8, True), size=11.5, color=store.CAT_COLOR.get(c, d.GREY), bold=True)
+        cv.label(x, y + 16, store.fmt_dur(v), size=11.5, color="text")
+
+
+def build_chart(w, dates, agg):
+    legend = 40 if agg["cats"] else 0
+    h = 158 + legend
+    cv = d.Canvas(w, h)
+    d.panel(cv, 0, 0, w, h, app.dark)
+    x0 = 14
+    x1 = w - 42
+    top = 14
+    bot = 158 - 26
+    lab_y = 158 - 11
+    t_str = store.today_str()
+    goal = S["goal_min"]
+    if legend:
+        chart_legend(cv, w, 158 + 4, agg["cats"])
+    if R.rng == "day":
+        peak = max(agg["hours"]) / 60.0 if agg["hours"] else 0.0
+        ymax = 60 if peak <= 60 else nice_max(peak)
+        ph = draw_grid(cv, w, x0, x1, top, bot, ymax)
+        bw = (x1 - x0) / 24.0
+        barw = max(3.0, bw * 0.62)
+        cur_hour = time.localtime().tm_hour if viewing_today(dates) else -1
+        for hr in range(24):
+            sec = agg["hours"][hr]
+            cx = x0 + bw * (hr + 0.5)
+            bx = cx - barw / 2.0
+            if sec >= 1.0:
+                full = max(2.0, ph * min(1.0, sec / 60.0 / ymax))
+                parts = cat_parts(agg["hour_cats"][hr], sum(agg["hour_cats"][hr].values()) or sec, full)
+                if not parts:
+                    parts = [(d.ACCENT, full)]
+                stacked_bar(cv, bx, barw, bot, parts, radius=3)
+            else:
+                cv.rect(bx, bot - 2, barw, 2, fill=d.STUB, radius=1)
+            if hr == cur_hour:
+                cv.circle(cx, bot + 5, 1.8, fill="text")
+            cv.region(x0 + bw * hr, top, x0 + bw * (hr + 1), bot + 8, "noop")
+        names = ["00", "06", "12", "18"] if S["clock24"] else ["12a", "6a", "12p", "6p"]
+        for hr, nm in zip((0, 6, 12, 18), names):
+            cv.label(x0 + bw * hr, lab_y, nm, size=10, color="faint", anchor="start")
+        return cv
+    per_day = agg["per_day"]
+    n = len(per_day)
+    vals = [pd[1] / 60.0 for pd in per_day]
+    peak = max(vals) if vals else 0.0
+    ymax = nice_max(max(peak, float(goal), 15.0))
+    ph = draw_grid(cv, w, x0, x1, top, bot, ymax)
+    bw = (x1 - x0) / float(n)
+    if R.rng == "week":
+        barw = min(bw * 0.55, 34.0)
+    else:
+        barw = bw * 0.7
+    for i, (ds, tot, cats) in enumerate(per_day):
+        cx = x0 + bw * (i + 0.5)
+        bx = cx - barw / 2.0
+        future = ds > t_str
+        if not future:
+            if tot > 0:
+                full = max(2.0, ph * min(1.0, tot / 60.0 / ymax))
+                if barw < 4.0:
+                    cv.rect(bx, bot - full, barw, full, fill=d.ACCENT, radius=min(1.5, barw / 2.0))
+                else:
+                    stacked_bar(cv, bx, barw, bot, cat_parts(cats, tot, full) or [(d.ACCENT, full)])
+            else:
+                cv.rect(bx, bot - 2, barw, 2, fill=d.STUB, radius=1)
+            cv.region(x0 + bw * i, 0, x0 + bw * (i + 1), 158, "day:" + ds)
+        is_today = (ds == t_str)
+        if R.rng == "week":
+            dt = store.to_date(ds)
+            nm = store.WEEKDAYS[dt.weekday()][0] if dt else ""
+            cv.label(cx, lab_y, nm, size=10, color="text" if is_today else "faint",
+                     anchor="center", bold=is_today)
+        elif (i + 1) in (1, 8, 15, 22, 29):
+            cv.label(cx, lab_y, str(i + 1), size=10, color="text" if is_today else "faint", anchor="center")
+    # average line (needs 2+ days with data) and goal line
+    yg = None
+    if goal > 0:
+        yg = bot - ph * min(1.0, goal / float(ymax))
+        gcol = d.ORANGE if peak > goal else d.GREEN
+        d.dashed(cv, x0, x1, yg, gcol, 1)
+        cv.label(x1 + 4, yg, "goal", size=9, color=gcol)
+    if agg["days_with_data"] >= 2:
+        avg_min = agg["total"] / agg["days_with_data"] / 60.0
+        ya = bot - ph * min(1.0, avg_min / ymax)
+        d.dashed(cv, x0, x1, ya, d.GREEN if goal <= 0 else "#8E8E93", 1)
+        if yg is None or abs(ya - yg) >= 12:
+            cv.label(x1 + 4, ya, "avg", size=9, color=d.GREEN if goal <= 0 else "dim")
+    return cv
+
+
+def build_donut(w, agg):
+    h = 156
+    cv = d.Canvas(w, h)
+    d.panel(cv, 0, 0, w, h, app.dark)
+    cv.label(16, 20, "By category", size=13, color="text", bold=True)
+    cx, cy, r, ring = 74, 90, 46, 12
+    total = sum(agg["cats"].values())
+    items = sorted([(c, v) for c, v in agg["cats"].items() if v > 0], key=lambda kv: -kv[1])
+    if len(items) > 6:
+        top5 = items[:5]
+        rest = sum(v for _, v in items[5:])
+        merged = []
+        found = False
+        for c, v in top5:
+            if c == "Other":
+                merged.append((c, v + rest))
+                found = True
+            else:
+                merged.append((c, v))
+        if not found:
+            merged.append(("Other", rest))
+        items = sorted(merged, key=lambda kv: -kv[1])
+    if total <= 0 or not items:
+        cv.arc(cx, cy, r, 0, 359.9, color="#8E8E9333", width=4)
+        cv.label(cx, cy, "0 m", size=12, color="dim", anchor="center", bold=True)
+        return cv
+    start = 0.0
+    for c, v in items:
+        frac = v / total
+        sweep = 360.0 * frac
+        col = store.CAT_COLOR.get(c, "#8E8E93")
+        if frac >= 0.9995:
+            cv.arc(cx, cy, r, 0, 359.9, color=col, width=ring)
+        else:
+            s = start + 0.75
+            e = start + sweep - 0.75
+            if e - s > 0.3:
+                cv.arc(cx, cy, r, s, e, color=col, width=ring)
+        start += sweep
+    cv.label(cx, cy - 6, store.fmt_dur(total), size=12, color="text", anchor="center", bold=True)
+    cv.label(cx, cy + 9, "total", size=10, color="faint", anchor="center")
+    lx = 150
+    right = w - 16
+    y = 46
+    for c, v in items:
+        col = store.CAT_COLOR.get(c, "#8E8E93")
+        pct = 100.0 * v / total
+        ptxt = "<1%" if pct < 1 else "%d%%" % int(round(pct))
+        ttxt = store.fmt_dur(v)
+        cv.circle(lx + 4, y, 4, fill=col)
+        room = right - 38 - d.tw(ttxt, 12) - 14 - (lx + 16)
+        cv.label(lx + 16, y, d.fit(c, 12, max(40.0, room)), size=12, color="text")
+        cv.label(right - 38, y, ttxt, size=12, color="dim", anchor="end")
+        cv.label(right, y, ptxt, size=12, color="text", anchor="end", bold=True)
+        y += 17
+    return cv
+
+
+def top_app_text(agg, room):
+    if not agg["apps"]:
+        return "\u2013"
+    key = max(agg["apps"].items(), key=lambda kv: kv[1])[0]
+    return d.fit("%s \u00b7 %s" % (db.name_of(key), store.fmt_dur(agg["apps"][key])), 14, room, True)
+
+
+def build_stats(w, dates, agg):
+    half = (w - 10) / 2.0
+    room = half - 36
+    if R.rng == "day":
+        first = "\u2013"
+        if agg["first_epoch"]:
+            first = store.fmt_clock(agg["first_epoch"], S["clock24"])
+        cards = [("First activity", first),
+                 ("Longest session", store.fmt_dur(agg["longest"])),
+                 ("App switches", str(agg["switches"])),
+                 ("Most used", top_app_text(agg, room))]
+    else:
+        busiest = "\u2013"
+        if agg["busiest_day"]:
+            busiest = d.fit("%s \u00b7 %s" % (store.short_date(agg["busiest_day"][0]),
+                                              store.fmt_dur(agg["busiest_day"][1])), 14, room, True)
+        t_str = store.today_str()
+        elapsed = max(1, len([x for x in dates if x <= t_str]))
+        avg = agg["total"] / agg["days_with_data"] if agg["days_with_data"] else 0.0
+        cards = [("Busiest day", busiest),
+                 ("Active days", "%d of %d" % (agg["days_with_data"], elapsed)),
+                 ("Avg per day", store.fmt_dur(avg)),
+                 ("Most used", top_app_text(agg, room))]
+    nodes = []
+    for title, value in cards:
+        nodes.append(fenn.card([label_text(title), T(value, "body", None, True)], padding=12, gap=2))
+    return d.grid(2, nodes)
+
+
+def app_icon(key, name, size):
+    """The app's own icon (PNG from its exe), or a letter tile in its category colour."""
+    path = ICONS.icon(key)
+    if path:
+        return fenn.image(path=path, width=size, height=size)
+    col = store.CAT_COLOR.get(db.cat_of(key), d.GREY)
+    cv = d.Canvas(size, size)
+    cv.rect(0, 0, size, size, fill=col, radius=size * 0.28)
+    cv.label(size / 2.0, size / 2.0, d.letter(name), size=size * 0.5, color="#FFFFFF", anchor="center", bold=True)
+    return cv.node()
+
+
+ROW_PAD = 8
+ICON = 30
+
+
+def app_row(w, key, sec, maxv, prefix="row-"):
+    """One app: icon, name, time and a bar; the whole text part opens the app."""
+    cid = prefix + key
+    cw_ = w - 2 * ROW_PAD - ICON - 10 - 4
+    h = 34
+    cv = d.Canvas(cw_, h)
+    cat = db.cat_of(key)
+    col = store.CAT_COLOR.get(cat, d.GREY)
+    name = db.name_of(key)
+    ttxt = store.fmt_dur(sec)
+    right = cw_
+    cv.label(right, 10, ttxt, size=12.5, color="dim", anchor="end")
+    room = right - d.tw(ttxt, 12.5) - 12
+    nm = d.fit(name, 13, room, True)
+    cv.label(0, 10, nm, size=13, color="text", bold=True)
+    cat_room = room - d.tw(nm, 13, True) - 10
+    if cat_room >= d.tw(cat, 10) + 4:
+        cv.label(d.tw(nm, 13, True) + 10, 11, cat, size=10, color="faint")
+    frac = (sec / maxv) if maxv > 0 else 0.0
+    bw = right - 2
+    cv.rect(0, 24, bw, 5, fill=d.STUB, radius=2.5)
+    cv.rect(0, 24, max(5.0, bw * min(1.0, frac)), 5, fill=col, radius=2.5)
+    cv.region(0, 0, cw_, h, "app:" + key)
+    canvases[cid] = cv
+    return fenn.card([fenn.row([app_icon(key, name, ICON), cv.node(id=cid)], gap=10, align="center")],
+                     padding=ROW_PAD)
+
+
+def sorted_apps(agg):
+    return sorted(agg["apps"].items(), key=lambda kv: -kv[1])
+
+
+def view_overview(w):
+    dates, label = store.period(R.rng, R.anchor, S["week_start"])
+    agg = db.aggregate(dates)
+    kids = [controls(label), build_hero(w, dates, agg).node()]
+    if agg["total"] <= 0:
+        kids.append(d.empty(w, "chart-bar", "No data yet",
+                            "Screen Time counts the time you actively use apps while Fenn is running.",
+                            app.dark).node())
+        return kids
+    kids.append(reg(build_chart(w, dates, agg), "chart"))
+    kids.append(build_donut(w, agg).node())
+    kids.append(build_stats(w, dates, agg))
+    kids.append(reg(d.heading(w, "Most used apps", "See all", "nav:apps"), "h-apps"))
+    apps = sorted_apps(agg)
+    maxv = apps[0][1] if apps else 0.0
+    rows = []
+    for key, sec in apps[:5]:
+        rows.append(app_row(w, key, sec, maxv))
+    kids.append(fenn.column(rows, gap=6, align="start"))
+    return kids
+
+
+def view_apps(w):
+    dates, label = store.period(R.rng, R.anchor, S["week_start"])
+    agg = db.aggregate(dates)
+    kids = [controls(label)]
+    apps = sorted_apps(agg)
+    if not apps:
+        kids.append(d.empty(w, "chart-bar", "No data yet",
+                            "Screen Time counts the time you actively use apps while Fenn is running.",
+                            app.dark).node())
+        return kids
+    maxv = apps[0][1]
+    rows = []
+    for key, sec in apps[:SHOWN]:
+        rows.append(app_row(w, key, sec, maxv))
+    kids.append(fenn.column(rows, gap=6, align="start"))
+    if len(apps) > SHOWN:
+        kids.append(label_text("and %d more" % (len(apps) - SHOWN)))
+    return kids
+
+
+def view_app(w):
+    key = R.app_key
+    if not key:
+        R.view = "apps"
+        return view_apps(w)
+    info = db.apps.get(key, {})
+    name = db.name_of(key)
+    cat = db.cat_of(key)
+    col = store.CAT_COLOR.get(cat, "#8E8E93")
+    kids = [fenn.row([fenn.button("back", label="Apps", icon="caret-left")], gap=8, align="center")]
+    tw_ = w - 2 * 12 - 44 - 12 - 4
+    hc = d.Canvas(tw_, 44)
+    hc.label(0, 12, d.fit(name, 16, tw_, True), size=16, color="text", bold=True)
+    hc.label(0, 33, d.fit("%s \u00b7 %s" % (cat, info.get("path") or key), 11, tw_), size=11, color="dim")
+    kids.append(fenn.card([fenn.row([app_icon(key, name, 44), hc.node()], gap=12, align="center")], padding=12))
+    # last 14 days
+    t = store.today()
+    days = [store.to_str(t - datetime.timedelta(days=13 - i)) for i in range(14)]
+    series = db.app_series(key, days)
+    mins = [s / 60.0 for s in series]
+    ymax = nice_max(max(max(mins), 15.0))
+    h = 128
+    cv = d.Canvas(w, h)
+    d.panel(cv, 0, 0, w, h, app.dark)
+    x0, x1, top, bot = 14, w - 42, 12, h - 24
+    ph = draw_grid(cv, w, x0, x1, top, bot, ymax)
+    bw = (x1 - x0) / 14.0
+    barw = min(bw * 0.6, 22.0)
+    for i, ds in enumerate(days):
+        cx = x0 + bw * (i + 0.5)
+        bx = cx - barw / 2.0
+        v = min(mins[i], float(ymax))
+        if v > 0:
+            bh = max(2.0, ph * v / ymax)
+            cv.rect(bx, bot - bh, barw, bh, fill=col, radius=min(3.0, barw / 2.0))
+        else:
+            cv.rect(bx, bot - 2, barw, 2, fill=d.STUB, radius=1)
+        dt = store.to_date(ds)
+        is_today = (i == 13)
+        cv.label(cx, h - 10, str(dt.day) if dt else "", size=9,
+                 color="text" if is_today else "faint", anchor="center", bold=is_today)
+    kids.append(cv.node())
+    # stats
+    week_dates = store.period("week", t, S["week_start"])[0]
+    all_days = sorted(db.days.keys())
+    with_data = [ds for ds in all_days if db.days[ds]["apps"].get(key, 0.0) > 0]
+    avg = (sum(db.days[ds]["apps"][key] for ds in with_data) / len(with_data)) if with_data else 0.0
+    cards = [("Today", store.fmt_dur(db.app_seconds(key, [store.to_str(t)]))),
+             ("This week", store.fmt_dur(db.app_seconds(key, week_dates))),
+             ("Daily average", store.fmt_dur(avg))]
+    nodes = [fenn.card([label_text(a), T(b, "body", None, True)], padding=12, gap=2) for a, b in cards]
+    kids.append(d.grid(3, nodes))
+    # controls
+    kids.append(label_text("Category"))
+    kids.append(reg(cat_pills(w, cat), "cats"))
+    kids.append(label_text("Daily limit"))
+    cur_lim = S["limits"].get(key, 0)
+    kids.append(fenn.chips("limit", ["Off", "15 m", "30 m", "1 h", "2 h", "3 h", "4 h"],
+                           nearest_index(LIMIT_CHOICES, cur_lim)))
+    kids.append(fenn.toggle("ignore_app", key in set(S["ignored"]), "Don't count this app"))
+    return kids
+
+
+def cat_pills(w, current):
+    """The eight categories as coloured pills that wrap onto a second line."""
+    pills, x, y, h = [], 0.0, 0.0, 28.0
+    for c in store.CAT_NAMES:
+        pw = d.tw(c, 12, True) + 34
+        if x > 0 and x + pw > w:
+            x, y = 0.0, y + h + 6
+        pills.append((c, x, y, pw))
+        x += pw + 6
+    cv = d.Canvas(w, y + h)
+    rim = d.glass(app.dark)[1]
+    for c, px, py, pw in pills:
+        col = store.CAT_COLOR[c]
+        on = c == current
+        cv.rect(px, py, pw, h, fill=d.alpha(col, 0.9 if on else 0.14), radius=h / 2.0,
+                stroke=None if on else rim, width=None if on else 1)
+        cv.circle(px + 13, py + h / 2.0, 4, fill="#FFFFFF" if on else col)
+        cv.label(px + 23, py + h / 2.0, c, size=12, color="#FFFFFF" if on else "text", bold=on)
+        cv.region(px, py, px + pw, py + h, "cat:" + c)
+    return cv
+
+
+def progress_color(p):
+    if p < 0.8:
+        return "green"
+    if p < 1.0:
+        return "orange"
+    return "red"
+
+
+def limit_row(w, key, used, limit_min):
+    h = 52
+    cv = d.Canvas(w, h)
+    d.panel(cv, 0, 0, w, h, app.dark, radius=12)
+    p = used / (limit_min * 60.0) if limit_min > 0 else 0.0
+    col = {"green": d.GREEN, "orange": d.ORANGE, "red": d.RED}[progress_color(p)]
+    right = w - 14
+    ttxt = "%s / %s" % (store.fmt_dur(used), store.fmt_dur(limit_min * 60))
+    cv.label(right, 17, ttxt, size=12, color="dim", anchor="end")
+    cv.label(14, 17, d.fit(db.name_of(key), 13, right - 14 - d.tw(ttxt, 12) - 12, True),
+             size=13, color="text", bold=True)
+    bw = w - 28
+    cv.rect(14, 33, bw, 6, fill="#8E8E9330", radius=3)
+    cv.rect(14, 33, max(4.0, bw * min(1.0, p)), 6, fill=col, radius=3)
+    cv.region(0, 0, w, h, "app:" + key)
+    return cv
+
+
+def view_limits(w):
+    kids = []
+    if R.alerts:
+        lines = []
+        for text in R.alerts[-3:]:
+            lines.append(fenn.row([fenn.icon("warning", size=16, color="orange"),
+                                   T(d.fit(text, 12, w - 80), "small")], gap=8, align="center"))
+        kids.append(fenn.card(lines, padding=12, gap=6))
+    goal = S["goal_min"]
+    total = db.day_total(R.cur_ds)
+    inner = [section_title("Daily goal"),
+             fenn.chips("goal", ["Off", "1 h", "2 h", "3 h", "4 h", "6 h", "8 h"],
+                        nearest_index(GOAL_CHOICES, goal))]
+    if goal > 0:
+        p = total / (goal * 60.0)
+        inner.append(fenn.progress(min(1.0, p), color=progress_color(p), width=int(w - 60)))
+        inner.append(T("%s of %s today" % (store.fmt_dur(total), store.fmt_dur(goal * 60)), "small", "dim"))
+    else:
+        inner.append(T("Set a daily goal to see your progress here.", "small", "dim"))
+    kids.append(fenn.card(inner, padding=14, gap=10))
+    kids.append(section_title("App limits"))
+    limits = S["limits"]
+    if limits:
+        today_apps = db.day(R.cur_ds)["apps"]
+        keys = sorted(limits.keys(), key=lambda k: -today_apps.get(k, 0.0))
+        rows = [reg(limit_row(w, k, today_apps.get(k, 0.0), limits[k]), "lim-" + k) for k in keys]
+        kids.append(fenn.column(rows, gap=6, align="start"))
+    else:
+        kids.append(T("Open an app in Apps and set a daily limit.", "small", "dim"))
+    kids.append(T("Limits notify; they don't block apps.", "small", "dim"))
+    return kids
+
+
+def view_settings(w):
+    kids = [section_title("Tracking"),
+            label_text("Stop counting after no keyboard or mouse input for"),
+            fenn.chips("idle", ["1 min", "2 min", "5 min", "10 min", "15 min", "30 min"],
+                       IDLE_CHOICES.index(S["idle_min"])),
+            fenn.toggle("fullscreen", S["fullscreen_active"], "Keep counting during fullscreen video or games"),
+            fenn.toggle("pause", S["paused"], "Pause tracking"),
+            text_block("Tracks only while Fenn is running. Nothing leaves this PC; "
+                       "window titles and keystrokes are never recorded.", w),
+            fenn.divider(),
+            section_title("Display"),
+            label_text("Week starts on"),
+            fenn.chips("week_start", ["Mon", "Sun"], 0 if S["week_start"] == 0 else 1),
+            fenn.toggle("clock24", S["clock24"], "24-hour clock"),
+            label_text("Accent colour")]
+    kids.append(reg(d.swatches(w, COLORS, S["color"], app.accent, app.dark), "swatches"))
+    kids.append(fenn.text_input("hex%d" % R.hex_gen, accent().upper(), hint="#RRGGBB", width=120))
+    kids += [fenn.divider(),
+             section_title("Alerts"),
+             fenn.toggle("alerts", S["alerts"], "Alert me when a limit or the daily goal is reached"),
+             fenn.toggle("island", S["island"], "Show goal progress ring on Fenn's island"),
+             fenn.divider(),
+             section_title("Ignored apps")]
+    ignored = sorted(k for k in S["ignored"] if k not in store.DEFAULT_IGNORED)
+    if ignored:
+        for key in ignored:
+            shown = key
+            if key in db.apps:
+                shown = "%s (%s)" % (db.name_of(key), key)
+            kids.append(fenn.row([fenn.button("unignore:" + key, icon="x", tooltip="Count this app again"),
+                                  T(d.fit(shown, 12, w - 70), "small")], gap=8, align="center"))
+    else:
+        kids.append(T("No apps are ignored.", "small", "dim"))
+    kids.append(text_block("Ignore an app from its page in Apps. The lock screen, Start, search and "
+                           "Fenn itself are never counted.", w))
+    kids += [fenn.divider(),
+             section_title("Data"),
+             label_text("Keep history for"),
+             fenn.chips("retention", ["90 days", "1 year", "Forever"],
+                        RETENTION_CHOICES.index(S["retention_days"])
+                        if S["retention_days"] in RETENTION_CHOICES else 1),
+             fenn.button("export", label="Export CSV", icon="download-simple")]
+    armed = R.armed_until and time.monotonic() <= R.armed_until
+    if armed:
+        pill = d.pill_button(260, "Click again to delete everything", "warning", d.RED, "wipe", app.dark)
+    else:
+        pill = d.pill_button(200, "Delete all data", "trash", d.RED, "wipe", app.dark)
+    kids.append(reg(pill, "wipe-pill"))
+    kids.append(T("%d days of data stored" % len(db.days), "small", "dim"))
+    return kids
+
+
+def build_content(w):
+    if R.view == "apps":
+        kids = view_apps(w)
+    elif R.view == "app":
+        kids = view_app(w)
+    elif R.view == "limits":
+        kids = view_limits(w)
+    elif R.view == "settings":
+        kids = view_settings(w)
+    else:
+        kids = view_overview(w)
+    if R.notice:
+        kids.append(T(R.notice, "small", "dim"))
+    return kids
+
+
+def page_view():
+    canvases.clear()
+    w = cw()
+    side = d.sidebar(SIDE_W, R.page_h, NAV_ITEMS, "apps" if R.view == "app" else R.view,
+                     NAV_BOTTOM, app.dark)
+    side_node = reg(side, "sidebar")
+    kids = build_content(w)
+    col = fenn.column(kids, gap=10, align="start", scroll=True, id=R.view)
+    return fenn.row([side_node, col], gap=GAP, align="start")
+
+
+def page_actions():
+    paused = S["paused"]
+    return [{"id": "toggle_pause",
+             "icon": "play" if paused else "pause",
+             "tooltip": "Resume tracking" if paused else "Pause tracking"}]
+
+
+def tile_lead(total, size):
+    goal = S["goal_min"]
+    if goal > 0:
+        p = min(1.0, total / (goal * 60.0))
+        return fenn.ring(p, "", size=size, color="orange" if total >= goal * 60 else "accent")
+    return fenn.icon("hourglass-medium", size=int(size * 0.66), color=d.ACCENT_HI, fill=True)
+
+
+def tile_view():
+    """Fits Fenn's tile sizes: small 44x44, wide 104x36, large 104x104 (sent in layout)."""
+    total = db.day_total(R.cur_ds)
+    size = R.tile_size
+    tw_ = float(R.tile_w or 104)
+    if S["paused"]:
+        if size == "small":
+            return fenn.column([fenn.icon("pause-circle", size=22, color="dim")], align="center", justify="center")
+        return fenn.row([fenn.icon("pause-circle", size=22, color="dim"),
+                         fenn.column([T("Paused", "body", None, True), T("Screen Time", "small", "dim")], gap=0)],
+                        gap=6, align="center")
+    big = store.fmt_compact(total)
+    key = db.top_app(R.cur_ds)
+    if size == "small":
+        return fenn.column([tile_lead(total, 22), T(big, "small", None, True)], gap=2, align="center",
+                           justify="center")
+    if size == "large":
+        day = db.day(R.cur_ds)
+        cv = d.Canvas(tw_, 34)
+        peak = max(max(day["hours"]), 60.0)
+        bw = tw_ / 24.0
+        cur = time.localtime().tm_hour
+        for hr in range(24):
+            v = day["hours"][hr]
+            hh = max(1.5, 32.0 * v / peak) if v >= 1 else 1.5
+            cv.rect(hr * bw + bw * 0.18, 34 - hh, bw * 0.64, hh,
+                    fill=d.ACCENT if hr == cur else (d.alpha(d.ACCENT, 0.6) if v >= 1 else d.STUB), radius=1)
+        sub = db.name_of(key) if key else "No activity yet"
+        return fenn.column([fenn.row([tile_lead(total, 24), T(big, "title", None, True)], gap=6, align="center"),
+                            cv.node(),
+                            T(d.fit(sub, 11, tw_), "small", "dim")], gap=6, align="start", justify="center")
+    lead_size = 26
+    room = max(30.0, tw_ - lead_size - 6)
+    sub = d.fit(db.name_of(key), 11, room) if key else "Today"
+    return fenn.row([tile_lead(total, lead_size),
+                     fenn.column([T(big, "body", None, True), T(sub, "small", "dim")], gap=0)],
+                    gap=6, align="center")
+
+
+def draw(force=False):
+    now = time.monotonic()
+    R.last_draw = now
+    try:
+        d.set_accent(accent())
+    except Exception:
+        log_err("accent")
+    if force or now - R.last_tile >= 10.0:
+        try:
+            app.tile(tile_view())
+            R.last_tile = now
+        except Exception:
+            log_err("tile")
+    if app.page_open or not R.page_sent:
+        try:
+            app.page(page_view(), page_actions())
+            R.page_sent = True
+        except Exception:
+            log_err("page")
+
+
+# ------------------------------------------------------------------- events
+
+def set_paused(value):
+    S["paused"] = bool(value)
+    db.save_settings()
+    if S["paused"]:
+        R.state = "paused"
+        R.cur_key = None
+        db.flush()
+
+
+def do_export():
+    try:
+        db.flush()
+        path, folder = db.export_csv()
+        set_notice("Exported to Downloads.")
+        try:
+            app.open(folder)
+        except Exception:
+            log_err("open")
+    except Exception:
+        log_err("export")
+        set_notice("Export failed.")
+
+
+def wipe_click():
+    now = time.monotonic()
+    if R.armed_until and now <= R.armed_until:
+        R.armed_until = 0.0
+        db.wipe()
+        db.day(R.cur_ds)
+        R.last_key = None
+        R.run = 0.0
+        R.alerts = []
+        set_notice("All data deleted.")
+    else:
+        R.armed_until = now + 5.0
+
+
+def do_action(act):
+    if act == "noop":
+        return
+    if act.startswith("nav:"):
+        view = act[4:]
+        R.view = view if view in VIEWS else "overview"
+        R.notice = ""
+    elif act.startswith("day:"):
+        dt = store.to_date(act[4:])
+        if dt is not None:
+            R.rng = "day"
+            R.anchor = min(dt, store.today())
+            R.view = "overview"
+    elif act.startswith("app:"):
+        R.app_key = act[4:]
+        R.view = "app"
+        R.notice = ""
+    elif act.startswith("color:"):
+        name = act[6:]
+        if name in [c[0] for c in COLORS]:
+            S["color"] = name
+            db.save_settings()
+    elif act.startswith("cat:") and R.app_key:
+        if act[4:] in store.CAT_COLOR:
+            db.set_category(R.app_key, act[4:])
+    elif act == "wipe":
+        wipe_click()
+
+
+def handle(eid, kind, value):
+    if not eid:
+        return
+    if eid in canvases and isinstance(value, dict) and "x" in value and "y" in value:
+        act = canvases[eid].hit(value["x"], value["y"])
+        if act:
+            do_action(act)
+        return
+    idx = value.get("index") if isinstance(value, dict) else None
+    if eid == "toggle_pause":
+        set_paused(not S["paused"])
+    elif eid == "pause":
+        set_paused(bool(value))
+    elif eid == "range" and idx in (0, 1, 2):
+        R.rng = RANGES[idx]
+        R.anchor = store.today()
+    elif eid == "prev":
+        R.anchor = db.move(R.rng, R.anchor, -1, S["week_start"])
+    elif eid == "next":
+        R.anchor = db.move(R.rng, R.anchor, 1, S["week_start"])
+    elif eid == "back":
+        R.view = "apps"
+    elif eid == "cat" and isinstance(idx, int) and 0 <= idx < len(store.CAT_NAMES) and R.app_key:
+        db.set_category(R.app_key, store.CAT_NAMES[idx])
+    elif eid == "limit" and isinstance(idx, int) and 0 <= idx < len(LIMIT_CHOICES) and R.app_key:
+        minutes = LIMIT_CHOICES[idx]
+        if minutes:
+            S["limits"][R.app_key] = minutes
+        else:
+            S["limits"].pop(R.app_key, None)
+        clear_flag(R.app_key)
+        db.save_settings()
+    elif eid == "ignore_app" and R.app_key:
+        cur = set(S["ignored"])
+        if value:
+            cur.add(R.app_key)
+        else:
+            cur.discard(R.app_key)
+        S["ignored"] = sorted(cur)
+        S["ignored_user_edited"] = True
+        db.save_settings()
+    elif eid == "goal" and isinstance(idx, int) and 0 <= idx < len(GOAL_CHOICES):
+        S["goal_min"] = GOAL_CHOICES[idx]
+        clear_flag(store.GOAL_FLAG)
+        db.save_settings()
+    elif eid == "idle" and isinstance(idx, int) and 0 <= idx < len(IDLE_CHOICES):
+        S["idle_min"] = IDLE_CHOICES[idx]
+        db.save_settings()
+    elif eid == "fullscreen":
+        S["fullscreen_active"] = bool(value)
+        db.save_settings()
+    elif eid == "week_start" and idx in (0, 1):
+        S["week_start"] = 0 if idx == 0 else 6
+        db.save_settings()
+    elif eid == "clock24":
+        S["clock24"] = bool(value)
+        db.save_settings()
+    elif eid == "alerts":
+        S["alerts"] = bool(value)
+        db.save_settings()
+    elif eid == "island":
+        S["island"] = bool(value)
+        db.save_settings()
+    elif eid == "retention" and isinstance(idx, int) and 0 <= idx < len(RETENTION_CHOICES):
+        S["retention_days"] = RETENTION_CHOICES[idx]
+        db.save_settings()
+        db.prune()
+    elif eid == "export":
+        do_export()
+    elif eid == "wipe":
+        wipe_click()
+    elif re.match(r"^hex\d*$", eid):
+        if kind == "submit":
+            col = hex6(value)
+            if col:
+                S["color"] = col
+                db.save_settings()
+                R.hex_gen += 1
+    else:
+        m = re.match(r"^unignore:(.+)$", eid)
+        if m:
+            cur = set(S["ignored"])
+            cur.discard(m.group(1))
+            S["ignored"] = sorted(cur)
+            S["ignored_user_edited"] = True
+            db.save_settings()
+    update_badge()
+
+
+@app.on_message("event")
+def on_event(msg):
+    try:
+        handle(msg.get("id"), msg.get("kind"), msg.get("value"))
+    except Exception:
+        log_err("event")
+    draw(True)
+
+
+@app.on_message("hello")
+def on_hello(msg):
+    draw(True)
+
+
+@app.on_message("theme")
+def on_theme(msg):
+    draw(True)
+
+
+@app.on_message("layout")
+def on_layout(msg):
+    try:
+        w = msg.get("width")
+        h = msg.get("height")
+        ok_w = isinstance(w, (int, float)) and not isinstance(w, bool) and w > 0
+        ok_h = isinstance(h, (int, float)) and not isinstance(h, bool) and h > 0
+        if msg.get("target") == "page":
+            if ok_w and ok_h and (int(w), int(h)) != (R.page_w, R.page_h):
+                app.log("page layout %dx%d" % (int(w), int(h)), "info")
+            if ok_w:
+                R.page_w = int(w)
+            if ok_h:
+                R.page_h = int(h)
+        elif msg.get("target") == "tile":
+            if msg.get("size") in ("small", "wide", "large"):
+                R.tile_size = msg["size"]
+            if ok_w:
+                R.tile_w = int(w)
+            if ok_h:
+                R.tile_h = int(h)
+    except Exception:
+        log_err("layout")
+    draw(True)
+
+
+@app.on_message("page_open")
+def on_page_open(msg):
+    try:
+        db.flush()
+        R.glyph_until = 0.0
+        update_badge()
+    except Exception:
+        log_err("page_open")
+    draw(True)
+
+
+@app.on_message("page_close")
+def on_page_close(msg):
+    R.armed_until = 0.0
+
+
+@app.on_message("shutdown")
+def on_shutdown(msg):
+    try:
+        db.flush()
+        db.save_settings()
+        db.save_apps()
+    except Exception:
+        log_err("shutdown")
+
+
+# ------------------------------------------------------------------- timers
+
+def tick():
+    try:
+        sample()
+    except Exception:
+        log_err("sample")
+    now = time.monotonic()
+    try:
+        if R.armed_until and now > R.armed_until:
+            R.armed_until = 0.0
+        if R.notice and now > R.notice_until:
+            R.notice = ""
+        if now - R.last_flush >= 30.0:
+            db.flush()
+            R.last_flush = now
+        update_badge()
+    except Exception:
+        log_err("tick")
+    try:
+        if now - R.last_draw >= (2.0 if app.page_open else 15.0):
+            draw()
+    except Exception:
+        log_err("draw")
+
+
+def scan_stamp():
+    out = {}
+    try:
+        for name in os.listdir(HERE):
+            if name.endswith(".py"):
+                try:
+                    out[name] = os.path.getmtime(os.path.join(HERE, name))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return out
+
+
+def reload_check():
+    """Hot reload: when a .py file changed, ask Fenn to restart the plugin (at most every 25 s)."""
+    try:
+        cur = scan_stamp()
+        if cur == R.stamp:
+            return
+        marker = os.path.join(app.data_dir, "reloaded")
+        if os.path.exists(marker) and time.time() - os.path.getmtime(marker) < 25.0:
+            return
+        open(marker, "w").close()
+        db.flush()
+        db.save_settings()
+        db.save_apps()
+        app.stop()
+    except Exception:
+        log_err("reload")
+
+
+if FIRST_RUN:
+    try:
+        pk = winapi.parent_exe_key()
+        if pk and pk not in SKIP_PARENTS and pk not in S["ignored"]:
+            S["ignored"] = sorted(set(S["ignored"]) | set([pk]))
+    except Exception:
+        pass
+    try:
+        db.save_settings()
+    except Exception:
+        pass
+
+def rekey_shared():
+    """Apps stored under a shared exe name (chrome.exe for every Chromium
+    browser) move to the key winapi.identify() now gives them, e.g. helium.exe."""
+    moves = {}
+    for key, info in list(db.apps.items()):
+        if key in winapi.SHARED and info.get("path"):
+            new, name = winapi.identify(info["path"], key)
+            if new != key and new not in db.apps:
+                moves[key] = (new, name)
+    for old, (new, name) in moves.items():
+        info = db.apps.pop(old)
+        info["name"] = name
+        db.apps[new] = info
+        for ds, day in db.days.items():
+            if old in day["apps"]:
+                day["apps"][new] = day["apps"].pop(old)
+                for h in day["happs"]:
+                    if old in h:
+                        h[new] = h.pop(old)
+                db.mark(ds)
+        if old in S["limits"]:
+            S["limits"][new] = S["limits"].pop(old)
+    if moves:
+        db.save_apps()
+        db.save_settings()
+        db.flush()
+
+
+try:
+    rekey_shared()
+except Exception:
+    log_err("rekey")
+db.day(R.cur_ds)
+for _k, _info in list(db.apps.items()):
+    if _info.get("path"):
+        ICONS.request(_k, _info["path"])
+R.stamp = scan_stamp()
+app.every(1, tick)
+app.every(2, reload_check)
+
+if __name__ == "__main__":
+    app.run()

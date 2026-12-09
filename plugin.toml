@@ -1,0 +1,13 @@
+# Screen time like on a phone: how long you actively use this PC, per app,
+# with day, week and month graphs stacked by category, app icons, a daily
+# goal and per-app limits. Counts only while you are active (idle, locked
+# and asleep time is skipped). Python, standard library only; no network.
+id = "screentime"
+name = "Screen Time"
+icon = "hourglass-medium"
+size = "wide"
+run = ["python", "main.py"]
+page_size = [640, 480]
+description = "Screen time like on your phone: hours per app, day, week and month graphs by category, app icons, a daily goal and app limits."
+author = "Lujlap"
+version = "1.0.0"
