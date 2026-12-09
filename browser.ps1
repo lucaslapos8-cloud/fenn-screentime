@@ -75,11 +75,12 @@ function Find-Info([long]$hwnd, [string]$kind) {
     if ($c.private) { return @("", 1) }
     if (-not $c.edit) { return @("", 0) }
     $e = $c.edit
-    if (-not $e.Current.HasKeyboardFocus) {      # while typing in the bar, keep the page's site
-        $vp = $null
-        if ($e.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
-            $c.site = Get-Site $vp.Current.Value
-        }
+    $vp = $null
+    if ($e.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+        $v = $vp.Current.Value
+        if (-not $e.Current.HasKeyboardFocus) { $c.site = Get-Site $v }
+        elseif (-not $v) { $c.site = "" }        # a new tab: the empty bar has the focus
+        # else: typing in the bar keeps the page's site
     }
     return @($c.site, 0)
 }

@@ -5,6 +5,8 @@ get their own. show() returns at once; the answer arrives later through
 on_answer (called on a reader thread; main.py hands it to its own loop).
 No print()."""
 
+import base64
+import json
 import os
 import subprocess
 import threading
@@ -19,6 +21,38 @@ class Popup(object):
         self.on_answer = on_answer
         self.lock = threading.Lock()
         self.open = {}  # proc -> (info, started); toasts aren't kept
+        self.spare = None  # a limit.ps1 -Standby, loaded and waiting: popups show at once
+        self.spare_after = 0.0  # no new spare until then: its start-up would slow the popup that's opening
+
+    def _spawn(self, extra):
+        return subprocess.Popen(
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-STA",
+             "-File", os.path.join(HERE, "limit.ps1"), "-Parent", str(os.getpid())] + extra,  # closes when we're gone
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=0x08000000, cwd=HERE, text=True, encoding="utf-8", errors="replace")
+
+    def warm(self, want):
+        """Keeps one popup ready while limits are set (want), none otherwise."""
+        spare = self.spare
+        if want and (spare is None or spare.poll() is not None) and time.monotonic() >= self.spare_after:
+            try:
+                self.spare = self._spawn(["-Standby"])
+            except OSError:
+                self.spare = None
+        elif not want and spare is not None:
+            self.spare = None
+            self._end(spare)
+
+    def _end(self, proc):
+        try:
+            proc.stdin.close()  # a standby exits when its input ends
+        except (OSError, ValueError):
+            pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
 
     def popups(self):
         """[(proc, info)] of the popups still up."""
@@ -41,18 +75,27 @@ class Popup(object):
         """A popup is up (on that window, when one is given)."""
         return any(hwnd is None or (info or {}).get("hwnd") == int(hwnd or 0) for _, info in self.popups())
 
+    @staticmethod
+    def _order(proc, order):
+        proc.stdin.write(order + "\n")
+        proc.stdin.flush()
+        proc.stdin.close()
+
     def show(self, kind, app_name, accent, dark, hwnd=0, seconds=15, info=None, page=False):
         """kind: ask | strict | save | again | toast. Toasts don't count as popups.
         page: a website's limit, so only the page is covered (tabs stay usable)."""
-        args = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-STA",
-                "-File", os.path.join(HERE, "limit.ps1"),
-                "-Kind", kind, "-App", app_name.replace('"', "'"), "-Accent", accent,
-                "-Theme", "dark" if dark else "light", "-Hwnd", str(int(hwnd or 0)), "-Seconds", str(int(seconds)),
-                "-Parent", str(os.getpid())]  # it closes itself once this plugin process is gone
-        if page:
-            args.append("-Page")
-        proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                creationflags=0x08000000, cwd=HERE, text=True, encoding="utf-8", errors="replace")
+        order = base64.b64encode(json.dumps({
+            "kind": kind, "app": app_name, "accent": accent, "theme": "dark" if dark else "light",
+            "hwnd": int(hwnd or 0), "seconds": int(seconds), "page": bool(page)}).encode("utf-8")).decode("ascii")
+        proc, self.spare = self.spare, None
+        self.spare_after = time.monotonic() + 4.0
+        if proc is None or proc.poll() is not None:
+            proc = self._spawn(["-Standby"])  # none ready: the same thing, just slower
+        try:
+            self._order(proc, order)
+        except (OSError, ValueError):  # the spare died just now: a fresh one
+            proc = self._spawn(["-Standby"])
+            self._order(proc, order)
         if kind != "toast":
             with self.lock:
                 self.open[proc] = (info or {}, time.monotonic())
@@ -73,7 +116,9 @@ class Popup(object):
         self.on_answer(kind, answer, info)
 
     def close(self, proc=None, key=None):
-        """Closes one popup, every popup about a key, or all of them."""
+        """Closes one popup, every popup about a key, or all of them (and the spare)."""
+        if proc is None and key is None:
+            self.warm(False)
         with self.lock:
             procs = list(self.open)
         for p in procs:

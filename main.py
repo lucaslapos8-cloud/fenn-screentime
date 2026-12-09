@@ -227,6 +227,10 @@ def roll_date(now):
         R.anchor = store.today()
 
 
+def site_limits():
+    return any(k.startswith("web:") for k in S["limits"])
+
+
 def current_site(fg):
     """The website in the foreground browser window, "~private", or None."""
     if not S["sites"] or fg is None or not fg.path or fg.aumid:
@@ -234,7 +238,7 @@ def current_site(fg):
     kind = sites.browser_kind(fg.path)
     if not kind:
         return None
-    HELPER.ask(fg.hwnd, kind)
+    HELPER.ask(fg.hwnd, kind, every=0.5 if site_limits() else 2.0)
     got = HELPER.latest(fg.hwnd)
     if got is None:
         return R.last_site if R.last_site_hwnd == fg.hwnd else None
@@ -553,6 +557,31 @@ def watch_site_popup():
             continue
         info["switched"] = True
         POPUP.close(proc)
+
+
+def fast_tick():
+    """While a website has a limit: the front browser's address bar is read
+    every half second, and its limit checked as soon as the site changes, so
+    the popup shows (or goes away on another tab) within about a second."""
+    if S["paused"] or not S["sites"] or not site_limits():
+        return
+    try:
+        watch_site_popup()
+        fg = winapi.foreground()
+        if fg is None or not fg.path or fg.aumid or winapi.is_locked(fg):
+            return
+        kind = sites.browser_kind(fg.path)
+        if not kind or fg.key.startswith("~") or fg.key in S["ignored"] or fg.key in store.DEFAULT_IGNORED:
+            return
+        HELPER.ask(fg.hwnd, kind, every=0.5)
+        got = HELPER.latest(fg.hwnd, max_age=1.5)
+        if not got or got[1] or not got[0]:
+            return
+        key = "web:" + (db.web_app_of(got[0]) or got[0])
+        if limit_of(key) and not POPUP.busy(fg.hwnd):
+            check_limit(db.day(R.cur_ds), key, fg, got[0])
+    except Exception:
+        log_err("fast")
 
 
 def close_tab_later(key, hwnd):
@@ -1989,6 +2018,7 @@ def tick():
         finish_kills()
         finish_tab_closes()
         watch_site_popup()
+        POPUP.warm(bool(S["limits"]) and not S["paused"])  # a popup ready to show at once
         if now - R.last_flush >= 30.0:
             db.flush()
             R.last_flush = now
@@ -2099,6 +2129,7 @@ for _k, _info in list(db.apps.items()):
         ICONS.request(_k, _info["path"])
 R.stamp = scan_stamp()
 app.every(1, tick)
+app.every(0.25, fast_tick)
 app.every(2, reload_check)
 
 if __name__ == "__main__":

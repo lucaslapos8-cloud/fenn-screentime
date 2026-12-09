@@ -211,7 +211,11 @@ don't install it, or keep the limit mode on Notify.
   `Favicons` and Firefox's `favicons.sqlite`.
 - `limit.ps1` + `popup.py`: the Time Limit window (WPF) with a quick spring
   scale-in, the Ignore sheet, the save countdown pill and the 5-minute toast;
-  one short-lived PowerShell process per popup, answering one line.
+  one PowerShell process per popup, answering one line. While limits are
+  set, one is kept loaded and waiting (`-Standby`, about 60 MB) so a popup
+  shows in a fraction of a second; it ends with the plugin. The blur photos
+  are taken already shrunk (GDI StretchBlt, HALFTONE), and website popups sit
+  over the browser's page (Chromium's page window, or the UIA document).
   `winapi.py` closes apps by posting WM_CLOSE to their windows and, in
   Strict, ending the processes left after 5 seconds.
 - `audio.py`: Windows Core Audio sessions on every output device; programs
@@ -244,6 +248,13 @@ MIT, see [LICENSE](LICENSE). `fenn.py` is Fenn's plugin helper (MIT, © The
 Nook contributors).
 
 ## Changelog
+
+**1.0.2**
+- Popups show much faster: about a second after a limited site or app comes
+  up (it was 2-5 s), and go away within half a second on another tab.
+- No more jumping: the website popup stays put while the browser loads or
+  switches tabs, and the blur keeps its size while you resize the window.
+- A new tab (Ctrl+T) counts as leaving the site, for limits and for website time.
 
 **1.0.1**
 - Limits work in every window at once: YouTube open in Helium and in Chrome

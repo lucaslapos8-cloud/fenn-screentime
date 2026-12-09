@@ -18,6 +18,10 @@
 # the spring animation). -Render <png> draws a phase to a file (for checks).
 # -Page (website limits): cover only the page in the browser window, so its
 # tabs and address bar stay usable.
+# -Standby: load everything, then wait for one line on stdin (base64 JSON with
+# kind, app, accent, theme, hwnd, seconds, page) and show that popup at once.
+# main.py keeps one of these ready, so a popup appears in a blink instead of
+# after PowerShell and WPF start up (1-2 s).
 param(
     [string]$Kind = "ask",
     [string]$App = "this app",
@@ -28,7 +32,8 @@ param(
     [string]$Render = "",
     [string]$Phase = "",
     [switch]$Page,
-    [int]$Parent = 0           # the plugin process: when it's gone (reload, crash, Fenn quit), so is the popup
+    [int]$Parent = 0,          # the plugin process: when it's gone (reload, crash, Fenn quit), so is the popup
+    [switch]$Standby
 )
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -53,6 +58,30 @@ Add-Type -Namespace ST -Name Win -MemberDefinition @"
 public delegate bool EnumProc(IntPtr h, IntPtr l);
 [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr p, EnumProc cb, IntPtr l);
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
+[DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+[DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+[DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+[DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int w, int h);
+[DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+[DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+[DllImport("gdi32.dll")] static extern int SetStretchBltMode(IntPtr dc, int mode);
+[DllImport("gdi32.dll")] static extern bool SetBrushOrgEx(IntPtr dc, int x, int y, IntPtr p);
+[DllImport("gdi32.dll")] static extern bool StretchBlt(IntPtr d, int dx, int dy, int dw, int dh, IntPtr s, int sx, int sy, int sw, int sh, uint rop);
+// A screen area photographed straight into a small picture (averaged while
+// shrinking): much faster than a full-size copy shrunk afterwards.
+public static IntPtr Snap(int x, int y, int w, int h, int dw, int dh) {
+    IntPtr scr = GetDC(IntPtr.Zero);
+    IntPtr mem = CreateCompatibleDC(scr);
+    IntPtr bmp = CreateCompatibleBitmap(scr, dw, dh);
+    IntPtr old = SelectObject(mem, bmp);
+    SetStretchBltMode(mem, 4);                 // HALFTONE: averages the pixels
+    SetBrushOrgEx(mem, 0, 0, IntPtr.Zero);
+    StretchBlt(mem, 0, 0, dw, dh, scr, x, y, w, h, 0x00CC0020);   // SRCCOPY
+    SelectObject(mem, old);
+    DeleteDC(mem);
+    ReleaseDC(IntPtr.Zero, scr);
+    return bmp;
+}
 // Chromium browsers: the visible page of the active tab is a child window
 public static RECT PageRect(IntPtr top) {
     RECT best = new RECT(); long area = 0;
@@ -73,6 +102,43 @@ public static RECT PageRect(IntPtr top) {
 # must happen before WPF or Windows Forms look at the screen.
 try { if (-not [ST.Win]::SetProcessDpiAwarenessContext([IntPtr](-4))) { [void][ST.Win]::SetProcessDPIAware() } }
 catch { try { [void][ST.Win]::SetProcessDPIAware() } catch { } }
+
+if ($Standby) {
+    # warm up the slow first calls (XAML, WPF windows, screen capture) while nobody waits
+    try {
+        $script:wpf = New-Object System.Windows.Application
+        $script:wpf.ShutdownMode = "OnExplicitShutdown"
+        $warm = [Windows.Markup.XamlReader]::Parse('<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" WindowStyle="None" AllowsTransparency="True" Background="Transparent" ShowInTaskbar="False" ShowActivated="False" Left="-20000" Top="-20000" Width="40" Height="40"><Grid><Border CornerRadius="9" Background="#01000000"><Border.Effect><BlurEffect Radius="4"/></Border.Effect><StackPanel><TextBlock Text="x"/><Button Content="x"/></StackPanel></Border><Image/></Grid></Window>')
+        $warm.Show()   # off-screen, never activated: creates and renders one layered window
+        $frame = New-Object System.Windows.Threading.DispatcherFrame
+        $done = New-Object System.Windows.Threading.DispatcherTimer
+        $done.Interval = [TimeSpan]::FromMilliseconds(250)
+        $done.add_Tick({ param($sender, $e) $sender.Stop(); $frame.Continue = $false })
+        $done.Start()
+        [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+        $warm.Close(); $warm = $null
+        $null = '{"a":1,"b":"x"}' | ConvertFrom-Json
+        $hb = [ST.Win]::Snap(0, 0, 64, 64, 8, 8); $b = [System.Drawing.Image]::FromHbitmap($hb); [void][ST.Win]::DeleteObject($hb)
+        $b2 = New-Object System.Drawing.Bitmap(8, 8); $g = [System.Drawing.Graphics]::FromImage($b2)
+        $ia = New-Object System.Drawing.Imaging.ImageAttributes; $ia.SetColorMatrix((New-Object System.Drawing.Imaging.ColorMatrix))
+        $g.DrawImage($b, (New-Object System.Drawing.Rectangle(0, 0, 8, 8)), 0, 0, 8, 8, [System.Drawing.GraphicsUnit]::Pixel, $ia)
+        $g.Dispose(); $ia.Dispose(); $b.Dispose()
+        $hb = $b2.GetHbitmap(); $null = [System.Windows.Interop.Imaging]::CreateBitmapSourceFromHBitmap($hb, [IntPtr]::Zero,
+            [System.Windows.Int32Rect]::Empty, [System.Windows.Media.Imaging.BitmapSizeOptions]::FromEmptyOptions())
+        [void][ST.Win]::DeleteObject($hb); $b2.Dispose()
+        $null = [System.Windows.Forms.Screen]::FromRectangle((New-Object System.Drawing.Rectangle(0, 0, 10, 10))).Bounds
+        $null = [System.Windows.Forms.SystemInformation]::VirtualScreen
+        $null = [ST.Win]::PageRect([IntPtr]::Zero)
+    } catch { }
+    $line = [Console]::In.ReadLine()          # null when the plugin is gone
+    if (-not $line) { exit }
+    try {
+        $o = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line.Trim())) | ConvertFrom-Json
+    } catch { exit }
+    $Kind = [string]$o.kind; $App = [string]$o.app; $Accent = [string]$o.accent; $Theme = [string]$o.theme
+    $Hwnd = [long]$o.hwnd; $Seconds = [int]$o.seconds
+    if ($o.page) { $Page = [switch]::Present }
+}
 
 $script:parentProc = $null
 if ($Parent) {
@@ -113,13 +179,21 @@ function Get-Target {
     $script:paged = $false
     if ($Page) {
         $pg = Get-PageRect $hw $frame
-        if ($pg) { $script:paged = $true; return $pg }
+        if ($pg) {
+            $script:paged = $true
+            $script:pageTop = $pg.Y - $frame.Y   # remembered: while the browser swaps its page window
+            return $pg                           # (tab switch, loading) the popup stays put
+        }
+        if ($script:pageTop -gt 0) {
+            $script:paged = $true
+            return New-Object System.Drawing.Rectangle($frame.X, ($frame.Y + $script:pageTop), $frame.Width, ($frame.Height - $script:pageTop))
+        }
     }
     return $frame
 }
 # The page area of a browser window: Chromium's page child window, otherwise
 # (Firefox) the web document as UI Automation sees it, cached per window size.
-$script:uiaKey = ""; $script:uiaInset = $null
+$script:uiaKey = ""; $script:uiaInset = $null; $script:pageTop = 0
 function Get-PageRect([IntPtr]$hw, $frame) {
     $c = [ST.Win]::PageRect($hw)
     if ($c.R - $c.L -lt 200 -or $c.B - $c.T -lt 120) {
@@ -165,24 +239,12 @@ function Get-Backdrop([int]$div = 8, [int]$pad = 0) {
         $want = New-Object System.Drawing.Rectangle(($tgt.X - $pad), ($tgt.Y - $pad), ($tgt.Width + 2 * $pad), ($tgt.Height + 2 * $pad))
         $got = [System.Drawing.Rectangle]::Intersect($want, [System.Windows.Forms.SystemInformation]::VirtualScreen)
         if ($got.Width -le 0 -or $got.Height -le 0) { return $null }
-        $cap = New-Object System.Drawing.Bitmap($got.Width, $got.Height)
-        $g = [System.Drawing.Graphics]::FromImage($cap)
-        $g.CopyFromScreen($got.X, $got.Y, 0, 0, $cap.Size)
-        $g.Dispose()
-        # a maximized or fullscreen window's margin is off the screen: fill it
-        # with the picture stretched, then put the real pixels on top
-        $bmp = New-Object System.Drawing.Bitmap($want.Width, $want.Height)
-        $g = [System.Drawing.Graphics]::FromImage($bmp)
-        if ($got.Width -ne $want.Width -or $got.Height -ne $want.Height) {
-            $g.DrawImage($cap, (New-Object System.Drawing.Rectangle(0, 0, $want.Width, $want.Height)))
-        }
-        $g.DrawImage($cap, ($got.X - $want.X), ($got.Y - $want.Y), $got.Width, $got.Height)
-        $g.Dispose(); $cap.Dispose()
-        # shrink (a cheap, strong blur) and lift the colours ~70% like macOS vibrancy
-        $sw = [math]::Max(1, [int]($bmp.Width / $div)); $sh = [math]::Max(1, [int]($bmp.Height / $div))
-        $small = New-Object System.Drawing.Bitmap($sw, $sh)
-        $g2 = [System.Drawing.Graphics]::FromImage($small)
-        $g2.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBilinear
+        # photograph the on-screen part already shrunk (a cheap, strong blur)
+        $cw = [math]::Max(1, [int]($got.Width / $div)); $ch = [math]::Max(1, [int]($got.Height / $div))
+        $hb = [ST.Win]::Snap($got.X, $got.Y, $got.Width, $got.Height, $cw, $ch)
+        $cap = [System.Drawing.Image]::FromHbitmap($hb)
+        [void][ST.Win]::DeleteObject($hb)
+        # lift the colours ~70% like macOS vibrancy
         $sat = 1.7; $lr = 0.3086 * (1 - $sat); $lg = 0.6094 * (1 - $sat); $lb = 0.0820 * (1 - $sat)
         $cm = New-Object System.Drawing.Imaging.ColorMatrix
         $cm.Matrix00 = $lr + $sat; $cm.Matrix01 = $lr; $cm.Matrix02 = $lr
@@ -191,10 +253,21 @@ function Get-Backdrop([int]$div = 8, [int]$pad = 0) {
         $cm.Matrix33 = 1; $cm.Matrix44 = 1
         $ia = New-Object System.Drawing.Imaging.ImageAttributes
         $ia.SetColorMatrix($cm)
-        $g2.DrawImage($bmp, (New-Object System.Drawing.Rectangle(0, 0, $sw, $sh)), 0, 0, $bmp.Width, $bmp.Height,
-            [System.Drawing.GraphicsUnit]::Pixel, $ia)
-        $g2.Dispose(); $ia.Dispose()
-        $bmp.Dispose()
+        $sw = [math]::Max(1, [int]($want.Width / $div)); $sh = [math]::Max(1, [int]($want.Height / $div))
+        $small = New-Object System.Drawing.Bitmap($sw, $sh)
+        $g2 = [System.Drawing.Graphics]::FromImage($small)
+        $g2.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBilinear
+        $px = [System.Drawing.GraphicsUnit]::Pixel
+        $k = $sw / [double]$want.Width
+        if ($got.Width -ne $want.Width -or $got.Height -ne $want.Height) {
+            # a maximized or fullscreen window's margin is off the screen: fill
+            # it with the picture stretched, then put the real pixels on top
+            $g2.DrawImage($cap, (New-Object System.Drawing.Rectangle(0, 0, $sw, $sh)), 0, 0, $cap.Width, $cap.Height, $px, $ia)
+        }
+        $dest = New-Object System.Drawing.Rectangle([int](($got.X - $want.X) * $k), [int](($got.Y - $want.Y) * $k),
+            [math]::Max(1, [int][math]::Ceiling($got.Width * $k)), [math]::Max(1, [int][math]::Ceiling($got.Height * $k)))
+        $g2.DrawImage($cap, $dest, 0, 0, $cap.Width, $cap.Height, $px, $ia)
+        $g2.Dispose(); $ia.Dispose(); $cap.Dispose()
         $hb = $small.GetHbitmap()
         $src = [System.Windows.Interop.Imaging]::CreateBitmapSourceFromHBitmap($hb, [IntPtr]::Zero, [System.Windows.Int32Rect]::Empty,
             [System.Windows.Media.Imaging.BitmapSizeOptions]::FromEmptyOptions())
@@ -204,6 +277,7 @@ function Get-Backdrop([int]$div = 8, [int]$pad = 0) {
         return $src
     } catch { return $null }
 }
+$script:shotW = $tgt.Width; $script:shotH = $tgt.Height   # the size the photos were taken at
 $shot = Get-Backdrop 12
 $PAD = 60                    # pixels photographed around the window, so its blur doesn't fade at the edges
 $haze = Get-Backdrop 20 $PAD  # even softer, for the whole window behind the card
@@ -293,7 +367,8 @@ $xaml = @"
       </Image>
     </Grid>
     <Rectangle x:Name="Dim" Fill="{VEIL}" Opacity="0"/>
-    <Image x:Name="Backdrop" Stretch="Fill" Opacity="0" RenderOptions.BitmapScalingMode="Linear" IsHitTestVisible="False">
+    <Image x:Name="Backdrop" Stretch="Fill" Opacity="0" RenderOptions.BitmapScalingMode="Linear" IsHitTestVisible="False"
+           HorizontalAlignment="Left" VerticalAlignment="Top">
       <Image.Effect><BlurEffect Radius="24" KernelType="Gaussian"/></Image.Effect>
     </Image>
     <Border x:Name="Card" Width="304" CornerRadius="26" Background="{TINT}" BorderBrush="{RIM}" BorderThickness="1"
@@ -374,9 +449,7 @@ function Place {
     $a = $script:area
     # the blurred picture is the window plus a margin; its blurry edges fall
     # outside, and the host cuts it to the window's rounded shape
-    $pd = $PAD / $s
-    $WinBlur.Margin = New-Object System.Windows.Thickness((-$pd), (-$pd), 0, 0)
-    $WinBlur.Width = $a.Width + 2 * $pd; $WinBlur.Height = $a.Height + 2 * $pd
+    Size-Glass
     $shape = Get-Shape $a
     $BlurHost.Clip = $shape; $Dim.Clip = $shape
     # a smaller window gets a smaller card (down to 78%), a big one keeps the full size
@@ -396,6 +469,14 @@ function Get-Shape($a) {
     }
     $g.Freeze()
     return $g
+}
+function Size-Glass {
+    # each photo is shown at the size it was taken: a resize leaves it in place
+    # (the new edge shows the veil for a moment) until the next photo
+    $s = $script:dip; $pd = $PAD / $s
+    $Backdrop.Width = $script:shotW / $s; $Backdrop.Height = $script:shotH / $s
+    $WinBlur.Margin = New-Object System.Windows.Thickness((-$pd), (-$pd), 0, 0)
+    $WinBlur.Width = $script:shotW / $s + 2 * $pd; $WinBlur.Height = $script:shotH / $s + 2 * $pd
 }
 function Center {
     $a = $script:area
@@ -683,6 +764,7 @@ function Refresh-Glass {
         $s1 = Get-Backdrop 12; $s2 = Get-Backdrop 20 $PAD
         if ($s1) { $Backdrop.Source = $s1 }
         if ($s2) { $WinBlur.Source = $s2 }
+        if ($s1 -or $s2) { $script:shotW = $tgt.Width; $script:shotH = $tgt.Height; Size-Glass }
         $hh = (New-Object System.Windows.Interop.WindowInteropHelper($win)).Handle
         [void][ST.Win]::SetWindowDisplayAffinity($hh, 0)
         $script:shooting = $false
@@ -706,7 +788,8 @@ $follow.add_Tick({
     if ($now.X -ne $tgt.X -or $now.Y -ne $tgt.Y -or $now.Width -ne $tgt.Width -or $now.Height -ne $tgt.Height) {
         $script:tgt = $now
         Fit-Window
-        $script:nextShot = [DateTime]::Now.AddMilliseconds(250)   # once it settles, a fresh blur
+        $soon = [DateTime]::Now.AddMilliseconds(150)      # a fresh blur soon, also while it's still being dragged
+        if ($script:nextShot -gt $soon) { $script:nextShot = $soon }
         return
     }
     if (-not $script:shooting -and [DateTime]::Now -ge $script:nextShot -and ($Dim.Opacity -gt 0.05 -or $Card.Opacity -gt 0.05 -or $Pill.Opacity -gt 0.05)) {
@@ -719,6 +802,6 @@ if (-not $preview) {
     $win.Topmost = $false
 }
 $follow.Start()
-$wpf = New-Object System.Windows.Application
+if ($script:wpf) { $wpf = $script:wpf } else { $wpf = New-Object System.Windows.Application }
 $wpf.ShutdownMode = "OnMainWindowClose"
 [void]$wpf.Run($win)
