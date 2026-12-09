@@ -52,6 +52,7 @@ $C = @{
     SEP    = $(if ($dark) { "#30FFFFFF" } else { "#22000000" })
     HOVER  = $(if ($dark) { "#18FFFFFF" } else { "#10000000" })
     SAND   = $(if ($dark) { "#1C1C1E" } else { "#FFFFFF" })
+    VEIL   = $(if ($dark) { "#47000000" } else { "#40FFFFFF" })   # over the blurred window
 }
 
 # ---- where: the app's window on its screen (pixels), else the screen's middle
@@ -87,6 +88,7 @@ function Get-Backdrop([int]$div = 8) {
     } catch { return $null }
 }
 $shot = Get-Backdrop
+$haze = Get-Backdrop 16   # even softer, for the whole window behind the card
 
 $xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -157,7 +159,11 @@ $xaml = @"
     <Geometry x:Key="Sand">M13.5,44.5 C15,38.5 19.5,35.5 22,34.5 C24.5,35.5 29,38.5 30.5,44.5 Z</Geometry>
   </Window.Resources>
   <Grid x:Name="Root">
-    <Rectangle x:Name="Dim" Fill="#59000000" RadiusX="9" RadiusY="9" Opacity="0"
+    <Image x:Name="WinBlur" Stretch="Fill" Opacity="0" RenderOptions.BitmapScalingMode="Linear" IsHitTestVisible="False"
+           HorizontalAlignment="Left" VerticalAlignment="Top">
+      <Image.Effect><BlurEffect Radius="24" KernelType="Gaussian"/></Image.Effect>
+    </Image>
+    <Rectangle x:Name="Dim" Fill="{VEIL}" RadiusX="9" RadiusY="9" Opacity="0"
                HorizontalAlignment="Left" VerticalAlignment="Top"/>
     <Image x:Name="Backdrop" Stretch="Fill" Opacity="0" RenderOptions.BitmapScalingMode="Linear" IsHitTestVisible="False">
       <Image.Effect><BlurEffect Radius="14" KernelType="Gaussian"/></Image.Effect>
@@ -217,11 +223,12 @@ $xaml = @"
 foreach ($k in $C.Keys) { $xaml = $xaml.Replace("{$k}", $C[$k]) }
 $win = [Windows.Markup.XamlReader]::Parse($xaml)
 function N([string]$name) { $win.FindName($name) }
-$Root = N "Root"; $Dim = N "Dim"; $Backdrop = N "Backdrop"
+$Root = N "Root"; $Dim = N "Dim"; $Backdrop = N "Backdrop"; $WinBlur = N "WinBlur"
 $Card = N "Card"; $CardScale = N "CardScale"; $CardSize = N "CardSize"; $Msg = N "Msg"; $Count = N "Count"; $Title = N "Title"
 $Main = N "Main"; $BtnA = N "BtnA"; $BtnB = N "BtnB"; $SheetBox = N "SheetBox"
 $Pill = N "Pill"; $PillScale = N "PillScale"; $PillText = N "PillText"; $PillBtn = N "PillBtn"
 if ($shot) { $Backdrop.Source = $shot }
+if ($haze) { $WinBlur.Source = $haze }
 
 $script:answered = $false
 $script:left = $Seconds
@@ -241,6 +248,9 @@ function Place {
     $Dim.Width = $a.Width; $Dim.Height = $a.Height
     $Backdrop.Width = $mon.Width / $s; $Backdrop.Height = $mon.Height / $s
     $Backdrop.HorizontalAlignment = "Left"; $Backdrop.VerticalAlignment = "Top"
+    # the app's window, blurred: the whole screen photo, shown only over the window
+    $WinBlur.Width = $mon.Width / $s; $WinBlur.Height = $mon.Height / $s
+    $WinBlur.Clip = New-Object System.Windows.Media.RectangleGeometry($a, 9, 9)
     # a smaller window gets a smaller card (down to 78%), a big one keeps the full size
     $fit = [math]::Min(1.0, [math]::Min(($a.Width - 32) / 340.0, ($a.Height - 32) / 400.0))
     $fit = [math]::Max(0.78, $fit)
@@ -309,7 +319,11 @@ function Shrink($el, $scale, [scriptblock]$after) {
     $scale.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, (Anim 1 0.9 150 $e))
     $el.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $fade)
 }
-function DimTo([double]$v) { $Dim.BeginAnimation([System.Windows.UIElement]::OpacityProperty, (Anim $Dim.Opacity $v 200 $null)) }
+function DimTo([double]$v) {
+    # the app's window blurs and darkens together (Safari's Time Limit look)
+    $Dim.BeginAnimation([System.Windows.UIElement]::OpacityProperty, (Anim $Dim.Opacity $v 220 $null))
+    $WinBlur.BeginAnimation([System.Windows.UIElement]::OpacityProperty, (Anim $WinBlur.Opacity $v 260 $null))
+}
 
 function Finish([string]$answer) {
     if ($script:answered) { return }
@@ -449,9 +463,10 @@ if ($Render) {
     $Root.Width = $W; $Root.Height = $H
     Place
     $Dim.Opacity = 1
+    $WinBlur.Opacity = 1
     switch ($Phase) {
         "sheet"    { $Msg.Text = "You've reached your limit on $App."; $Main.Visibility = "Collapsed"; $SheetBox.Visibility = "Visible" }
-        "pill"     { $Card.Visibility = "Collapsed"; $Dim.Opacity = 0.0; $Pill.Visibility = "Visible"; $Pill.Opacity = 1; $PillScale.ScaleX = 1; $PillScale.ScaleY = 1; $PillText.Text = "Save your work  $dot  $App closes in 24 s" }
+        "pill"     { $Card.Visibility = "Collapsed"; $Dim.Opacity = 0.0; $WinBlur.Opacity = 0.0; $Pill.Visibility = "Visible"; $Pill.Opacity = 1; $PillScale.ScaleX = 1; $PillScale.ScaleY = 1; $PillText.Text = "Save your work  $dot  $App closes in 24 s" }
         "finished" { $Msg.Text = "Did you save your work? $App closes now."; $BtnA.Content = "Yes, close $App"; $BtnB.Content = "15 more seconds"; $Count.Visibility = "Visible"; $Count.Text = "Closing in 12 s" }
         "strict"   { $Msg.Text = "You've reached your limit on $App. It closes now."; $BtnB.Visibility = "Collapsed"; $Count.Visibility = "Visible"; $Count.Text = "Closing in 15 s" }
         default    { $Msg.Text = "You've reached your limit on $App." }
