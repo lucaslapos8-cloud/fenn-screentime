@@ -141,7 +141,9 @@ function Get-PageRect([IntPtr]$hw, $frame) {
     $c.L = [math]::Max($c.L, $frame.X); $c.R = [math]::Min($c.R, $frame.Right); $c.B = [math]::Min($c.B, $frame.Bottom)
     if ($c.T -lt $frame.Y + 24 -or $c.T -gt $frame.Y + $frame.Height / 2) { return $null }
     if ($c.R - $c.L -lt $frame.Width / 2 -or $c.B - $c.T -lt 120) { return $null }
-    return New-Object System.Drawing.Rectangle($c.L, $c.T, ($c.R - $c.L), ($c.B - $c.T))
+    # only the top stops at the toolbar: some browsers (Helium) frame the page
+    # with a few pixels of border, which would stay sharp at the sides and bottom
+    return New-Object System.Drawing.Rectangle($frame.X, $c.T, $frame.Width, ($frame.Bottom - $c.T))
 }
 $tgt = Get-Target
 $preview = -not $tgt
