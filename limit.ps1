@@ -1,6 +1,6 @@
-# Screen Time's limit popup: an iOS-style "Time Limit" card over the app's
-# screen, or a small pill at the top of it. main.py starts one per popup and
-# reads one answer line from stdout:
+# Screen Time's limit popup: an iOS-style "Time Limit" card centred on the
+# app's window (sized to it), on frosted glass, or a small pill at the top of
+# that window. main.py starts one per popup and reads one answer line:
 #   ok              Ask: close the app
 #   ignore:more1    Ask: one more minute
 #   ignore:remind15 Ask: remind me in 15 minutes
@@ -11,7 +11,11 @@
 # Kinds: ask, strict (OK only + countdown), save (Strict with time to save:
 # a countdown pill, then "Finished?", once 15 more seconds), again (Strict,
 # reopened after it was closed today) and toast (a short "5 minutes left").
-# -Render <png> draws a phase to a file instead of showing it (for checks).
+#
+# The glass: Windows can't blur what's behind a WPF window, so the screen is
+# photographed just before the popup shows, shrunk and blurred, and shown
+# only inside the card's rounded shape (clipped every frame, so it follows
+# the spring animation). -Render <png> draws a phase to a file (for checks).
 param(
     [string]$Kind = "ask",
     [string]$App = "this app",
@@ -24,25 +28,65 @@ param(
 )
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms, System.Drawing
 Add-Type -Namespace ST -Name Win -MemberDefinition @"
+[StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
 [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
 [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
 [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr h, int i, int v);
+[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+[DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr h);
 "@
 
 $dark = $Theme -ne "light"
 $C = @{
     ACCENT = $Accent
-    CARD   = $(if ($dark) { "#F21C1C1E" } else { "#F7F9F9FB" })
+    TINT   = $(if ($dark) { "#B01C1C1E" } else { "#B8F4F4F7" })   # see-through over the blurred backdrop
+    RIM    = $(if ($dark) { "#26FFFFFF" } else { "#40FFFFFF" })
     TEXT   = $(if ($dark) { "#FFFFFF" } else { "#1C1C1E" })
-    DIM    = $(if ($dark) { "#A8FFFFFF" } else { "#A01C1C1E" })
-    ROW    = $(if ($dark) { "#2C2C2E" } else { "#E9E9EE" })
-    SEP    = $(if ($dark) { "#38FFFFFF" } else { "#22000000" })
-    HOVER  = $(if ($dark) { "#14FFFFFF" } else { "#0C000000" })
+    DIM    = $(if ($dark) { "#B0FFFFFF" } else { "#A01C1C1E" })
+    ROW    = $(if ($dark) { "#40767680" } else { "#33767680" })
+    SEP    = $(if ($dark) { "#30FFFFFF" } else { "#22000000" })
+    HOVER  = $(if ($dark) { "#18FFFFFF" } else { "#10000000" })
     SAND   = $(if ($dark) { "#1C1C1E" } else { "#FFFFFF" })
 }
+
+# ---- where: the app's window on its screen (pixels), else the screen's middle
+$scr = if ($Hwnd) { [System.Windows.Forms.Screen]::FromHandle([IntPtr]$Hwnd) } else { [System.Windows.Forms.Screen]::PrimaryScreen }
+$mon = $scr.Bounds
+$tgt = $null
+if ($Hwnd -and [ST.Win]::IsWindowVisible([IntPtr]$Hwnd) -and -not [ST.Win]::IsIconic([IntPtr]$Hwnd)) {
+    $r = New-Object ST.Win+RECT
+    if ([ST.Win]::GetWindowRect([IntPtr]$Hwnd, [ref]$r)) {
+        $x1 = [math]::Max($r.L, $mon.X); $y1 = [math]::Max($r.T, $mon.Y)
+        $x2 = [math]::Min($r.R, $mon.Right); $y2 = [math]::Min($r.B, $mon.Bottom)
+        if ($x2 - $x1 -ge 200 -and $y2 - $y1 -ge 160) { $tgt = New-Object System.Drawing.Rectangle($x1, $y1, ($x2 - $x1), ($y2 - $y1)) }
+    }
+}
+if (-not $tgt) { $tgt = $mon }   # no window to sit on (a preview): the whole screen
+
+# ---- the backdrop: a small, blurred photo of the screen (before we show anything)
+function Get-Backdrop([int]$div = 8) {
+    try {
+        $bmp = New-Object System.Drawing.Bitmap($mon.Width, $mon.Height)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.CopyFromScreen($mon.X, $mon.Y, 0, 0, $bmp.Size)
+        $g.Dispose()
+        $small = New-Object System.Drawing.Bitmap($bmp, [int]($mon.Width / $div), [int]($mon.Height / $div))
+        $bmp.Dispose()
+        $hb = $small.GetHbitmap()
+        $src = [System.Windows.Interop.Imaging]::CreateBitmapSourceFromHBitmap($hb, [IntPtr]::Zero, [System.Windows.Int32Rect]::Empty,
+            [System.Windows.Media.Imaging.BitmapSizeOptions]::FromEmptyOptions())
+        [void][ST.Win]::DeleteObject($hb)
+        $small.Dispose()
+        $src.Freeze()
+        return $src
+    } catch { return $null }
+}
+$shot = Get-Backdrop
 
 $xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -60,8 +104,26 @@ $xaml = @"
         <Trigger Property="IsPressed" Value="True"><Setter TargetName="B" Property="Opacity" Value="0.68"/></Trigger>
       </ControlTemplate.Triggers>
     </ControlTemplate>
-    <ControlTemplate x:Key="RowT" TargetType="Button">
+    <ControlTemplate x:Key="RowTop" TargetType="Button">
+      <Border x:Name="B" Background="Transparent" Height="46" CornerRadius="16,16,0,0">
+        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      </Border>
+      <ControlTemplate.Triggers>
+        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Background" Value="{HOVER}"/></Trigger>
+        <Trigger Property="IsPressed" Value="True"><Setter TargetName="B" Property="Opacity" Value="0.6"/></Trigger>
+      </ControlTemplate.Triggers>
+    </ControlTemplate>
+    <ControlTemplate x:Key="RowMid" TargetType="Button">
       <Border x:Name="B" Background="Transparent" Height="46">
+        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      </Border>
+      <ControlTemplate.Triggers>
+        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Background" Value="{HOVER}"/></Trigger>
+        <Trigger Property="IsPressed" Value="True"><Setter TargetName="B" Property="Opacity" Value="0.6"/></Trigger>
+      </ControlTemplate.Triggers>
+    </ControlTemplate>
+    <ControlTemplate x:Key="RowBot" TargetType="Button">
+      <Border x:Name="B" Background="Transparent" Height="46" CornerRadius="0,0,16,16">
         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
       </Border>
       <ControlTemplate.Triggers>
@@ -85,7 +147,7 @@ $xaml = @"
       <Setter Property="FontWeight" Value="Normal"/>
     </Style>
     <Style x:Key="Row" TargetType="Button">
-      <Setter Property="Template" Value="{StaticResource RowT}"/>
+      <Setter Property="Template" Value="{StaticResource RowMid}"/>
       <Setter Property="Foreground" Value="{ACCENT}"/>
       <Setter Property="FontSize" Value="15"/>
       <Setter Property="Cursor" Value="Hand"/>
@@ -95,11 +157,16 @@ $xaml = @"
     <Geometry x:Key="Sand">M13.5,44.5 C15,38.5 19.5,35.5 22,34.5 C24.5,35.5 29,38.5 30.5,44.5 Z</Geometry>
   </Window.Resources>
   <Grid x:Name="Root">
-    <Border x:Name="Dim" Background="#66000000" Opacity="0"/>
-    <Border x:Name="Card" Width="304" CornerRadius="26" Background="{CARD}" Padding="22,26,22,18"
-            HorizontalAlignment="Center" VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5" Opacity="0">
+    <Rectangle x:Name="Dim" Fill="#59000000" RadiusX="9" RadiusY="9" Opacity="0"
+               HorizontalAlignment="Left" VerticalAlignment="Top"/>
+    <Image x:Name="Backdrop" Stretch="Fill" Opacity="0" RenderOptions.BitmapScalingMode="Linear" IsHitTestVisible="False">
+      <Image.Effect><BlurEffect Radius="14" KernelType="Gaussian"/></Image.Effect>
+    </Image>
+    <Border x:Name="Card" Width="304" CornerRadius="26" Background="{TINT}" BorderBrush="{RIM}" BorderThickness="1"
+            Padding="22,26,22,18" HorizontalAlignment="Left" VerticalAlignment="Top" RenderTransformOrigin="0.5,0.5" Opacity="0">
+      <Border.LayoutTransform><ScaleTransform x:Name="CardSize" ScaleX="1" ScaleY="1"/></Border.LayoutTransform>
       <Border.RenderTransform><ScaleTransform x:Name="CardScale" ScaleX="0.82" ScaleY="0.82"/></Border.RenderTransform>
-      <Border.Effect><DropShadowEffect BlurRadius="48" ShadowDepth="10" Opacity="0.42" Color="#000000"/></Border.Effect>
+      <Border.Effect><DropShadowEffect BlurRadius="50" ShadowDepth="12" Opacity="0.35" Color="#000000"/></Border.Effect>
       <StackPanel>
         <Viewbox Width="38" Height="45" HorizontalAlignment="Center" Margin="0,0,0,14">
           <Canvas Width="44" Height="52">
@@ -115,23 +182,24 @@ $xaml = @"
           <Button x:Name="BtnB" Style="{StaticResource Secondary}" Content="Ignore Limit" Margin="0,8,0,0"/>
         </StackPanel>
         <StackPanel x:Name="SheetBox" Visibility="Collapsed" Margin="0,18,0,0">
-          <Border CornerRadius="16" Background="{ROW}" ClipToBounds="True">
+          <Border CornerRadius="16" Background="{ROW}">
             <StackPanel>
-              <Button x:Name="More1" Style="{StaticResource Row}" Content="One More Minute"/>
+              <Button x:Name="More1" Style="{StaticResource Row}" Template="{StaticResource RowTop}" Content="One More Minute"/>
               <Border Height="1" Background="{SEP}" Margin="14,0"/>
               <Button x:Name="Remind" Style="{StaticResource Row}" Content="Remind Me in 15 Minutes"/>
               <Border Height="1" Background="{SEP}" Margin="14,0"/>
-              <Button x:Name="Today" Style="{StaticResource Row}" Content="Ignore Limit for Today"/>
+              <Button x:Name="Today" Style="{StaticResource Row}" Template="{StaticResource RowBot}" Content="Ignore Limit for Today"/>
             </StackPanel>
           </Border>
           <Button x:Name="Cancel" Style="{StaticResource Secondary}" Content="Cancel" FontWeight="SemiBold" Margin="0,8,0,0"/>
         </StackPanel>
       </StackPanel>
     </Border>
-    <Border x:Name="Pill" Visibility="Collapsed" VerticalAlignment="Top" HorizontalAlignment="Center" Margin="0,22,0,0"
-            CornerRadius="26" Background="{CARD}" Padding="16,9,9,9" RenderTransformOrigin="0.5,0.5" Opacity="0">
+    <Border x:Name="Pill" Visibility="Collapsed" VerticalAlignment="Top" HorizontalAlignment="Left"
+            CornerRadius="26" Background="{TINT}" BorderBrush="{RIM}" BorderThickness="1" Padding="16,9,9,9"
+            RenderTransformOrigin="0.5,0.5" Opacity="0">
       <Border.RenderTransform><ScaleTransform x:Name="PillScale" ScaleX="0.82" ScaleY="0.82"/></Border.RenderTransform>
-      <Border.Effect><DropShadowEffect BlurRadius="30" ShadowDepth="6" Opacity="0.4" Color="#000000"/></Border.Effect>
+      <Border.Effect><DropShadowEffect BlurRadius="30" ShadowDepth="6" Opacity="0.32" Color="#000000"/></Border.Effect>
       <StackPanel Orientation="Horizontal">
         <Viewbox Width="16" Height="19" VerticalAlignment="Center">
           <Canvas Width="44" Height="52">
@@ -149,16 +217,69 @@ $xaml = @"
 foreach ($k in $C.Keys) { $xaml = $xaml.Replace("{$k}", $C[$k]) }
 $win = [Windows.Markup.XamlReader]::Parse($xaml)
 function N([string]$name) { $win.FindName($name) }
-$Dim = N "Dim"; $Card = N "Card"; $CardScale = N "CardScale"; $Msg = N "Msg"; $Count = N "Count"; $Title = N "Title"
+$Root = N "Root"; $Dim = N "Dim"; $Backdrop = N "Backdrop"
+$Card = N "Card"; $CardScale = N "CardScale"; $CardSize = N "CardSize"; $Msg = N "Msg"; $Count = N "Count"; $Title = N "Title"
 $Main = N "Main"; $BtnA = N "BtnA"; $BtnB = N "BtnB"; $SheetBox = N "SheetBox"
 $Pill = N "Pill"; $PillScale = N "PillScale"; $PillText = N "PillText"; $PillBtn = N "PillBtn"
+if ($shot) { $Backdrop.Source = $shot }
 
 $script:answered = $false
 $script:left = $Seconds
 $script:step = ""
 $script:extraUsed = $false
+$script:dip = 1.0          # device pixels per WPF unit on this screen
+$script:area = $null       # the app window in WPF units, relative to this screen
 $script:timer = New-Object System.Windows.Threading.DispatcherTimer
 $script:timer.Interval = [TimeSpan]::FromSeconds(1)
+
+# ---- layout: centre the card on the app's window, sized to it
+function Place {
+    $s = $script:dip
+    $script:area = New-Object System.Windows.Rect((($tgt.X - $mon.X) / $s), (($tgt.Y - $mon.Y) / $s), ($tgt.Width / $s), ($tgt.Height / $s))
+    $a = $script:area
+    $Dim.Margin = New-Object System.Windows.Thickness($a.X, $a.Y, 0, 0)
+    $Dim.Width = $a.Width; $Dim.Height = $a.Height
+    $Backdrop.Width = $mon.Width / $s; $Backdrop.Height = $mon.Height / $s
+    $Backdrop.HorizontalAlignment = "Left"; $Backdrop.VerticalAlignment = "Top"
+    # a smaller window gets a smaller card (down to 78%), a big one keeps the full size
+    $fit = [math]::Min(1.0, [math]::Min(($a.Width - 32) / 340.0, ($a.Height - 32) / 400.0))
+    $fit = [math]::Max(0.78, $fit)
+    $CardSize.ScaleX = $fit; $CardSize.ScaleY = $fit
+    Center
+}
+function Center {
+    $a = $script:area
+    if (-not $a) { return }
+    $Card.Margin = New-Object System.Windows.Thickness(0)   # measured sizes include the margin
+    $Pill.Margin = New-Object System.Windows.Thickness(0)
+    $Card.Measure((New-Object System.Windows.Size([double]::PositiveInfinity, [double]::PositiveInfinity)))
+    $cw = $Card.DesiredSize.Width; $ch = $Card.DesiredSize.Height
+    $x = $a.X + ($a.Width - $cw) / 2; $y = $a.Y + ($a.Height - $ch) / 2
+    $Card.Margin = New-Object System.Windows.Thickness([math]::Max(8, $x), [math]::Max(8, $y), 0, 0)
+    $Pill.Measure((New-Object System.Windows.Size([double]::PositiveInfinity, [double]::PositiveInfinity)))
+    $pw = $Pill.DesiredSize.Width
+    $Pill.Margin = New-Object System.Windows.Thickness([math]::Max(8, $a.X + ($a.Width - $pw) / 2), ($a.Y + 16), 0, 0)
+}
+
+# ---- the glass follows the card and pill, frame by frame
+function Clip-Glass {
+    $group = New-Object System.Windows.Media.GeometryGroup
+    $op = 0.0
+    foreach ($pair in @(@($Card, 26.0), @($Pill, 26.0))) {
+        $el = $pair[0]
+        if ($el.Visibility -ne "Visible" -or $el.Opacity -le 0.01 -or $el.ActualWidth -le 0) { continue }
+        try {
+            $b = $el.TransformToAncestor($Root).TransformBounds((New-Object System.Windows.Rect(0, 0, $el.ActualWidth, $el.ActualHeight)))
+        } catch { continue }
+        $k = $b.Width / [math]::Max(1.0, $el.ActualWidth)
+        $rad = $pair[1] * $k
+        $group.Children.Add((New-Object System.Windows.Media.RectangleGeometry($b, $rad, $rad)))
+        $op = [math]::Max($op, $el.Opacity)
+    }
+    $Backdrop.Clip = $group
+    $Backdrop.Opacity = $op
+}
+[System.Windows.Media.CompositionTarget]::add_Rendering({ Clip-Glass })
 
 # ---- motion: a quick scale-up that overshoots a little and settles (iOS alert feel)
 function Anim([double]$from, [double]$to, [int]$ms, $ease) {
@@ -202,6 +323,7 @@ function Finish([string]$answer) {
 }
 
 function Clock([int]$s) { if ($s -ge 60) { "{0}:{1:00}" -f [math]::Floor($s / 60), ($s % 60) } else { "$s s" } }
+$dot = [char]0x00B7
 
 # ---- phases
 function Show-Card([string]$body, [string]$a, [string]$b, [bool]$countdown) {
@@ -212,23 +334,25 @@ function Show-Card([string]$body, [string]$a, [string]$b, [bool]$countdown) {
     $Main.Visibility = "Visible"; $SheetBox.Visibility = "Collapsed"
     $Count.Visibility = $(if ($countdown) { "Visible" } else { "Collapsed" })
     $Dim.IsHitTestVisible = $true
+    Center
     DimTo 1
     Pop $Card $CardScale
 }
 function Show-Pill([string]$button) {
-    $Dim.IsHitTestVisible = $false     # transparent from here: clicks reach the app underneath
+    $Dim.IsHitTestVisible = $false     # see-through from here: clicks reach the app underneath
     DimTo 0
     if ($Card.Visibility -eq "Visible" -and $Card.Opacity -gt 0) {
         Shrink $Card $CardScale { $Card.Visibility = "Collapsed" }
     }
     if ($button) { $PillBtn.Content = $button; $PillBtn.Visibility = "Visible" } else { $PillBtn.Visibility = "Collapsed" }
+    Center
     Pop $Pill $PillScale 0.7 0.5 420
 }
 function Update-Text {
     $t = Clock $script:left
     switch ($script:step) {
         "strict"   { $Count.Text = "Closing in $t" }
-        "save"     { $Count.Text = "Closes in $t"; $PillText.Text = "Save your work  $([char]0x00B7)  $App closes in $t" }
+        "save"     { $Count.Text = "Closes in $t"; $PillText.Text = "Save your work  $dot  $App closes in $t" }
         "finished" { $Count.Text = "Closing in $t" }
         "extra"    { $PillText.Text = "$App closes in $t" }
     }
@@ -265,6 +389,7 @@ $BtnB.add_Click({
     switch ($script:step) {
         "ask" {
             $Main.Visibility = "Collapsed"; $SheetBox.Visibility = "Visible"
+            Center
             Pop $Card $CardScale 0.96 0.6 320
         }
         "save"     { Finish "close" }            # "Close now"
@@ -278,7 +403,7 @@ $BtnB.add_Click({
         }
     }
 })
-(N "Cancel").add_Click({ $SheetBox.Visibility = "Collapsed"; $Main.Visibility = "Visible"; Pop $Card $CardScale 0.96 0.6 320 })
+(N "Cancel").add_Click({ $SheetBox.Visibility = "Collapsed"; $Main.Visibility = "Visible"; Center; Pop $Card $CardScale 0.96 0.6 320 })
 (N "More1").add_Click({ Finish "ignore:more1" })
 (N "Remind").add_Click({ Finish "ignore:remind15" })
 (N "Today").add_Click({ Finish "ignore:today" })
@@ -286,7 +411,7 @@ $PillBtn.add_Click({ Finish "close" })
 $win.add_KeyDown({
     param($s, $e)
     if ($e.Key -eq "Return" -and $script:step -eq "ask") { Finish "ok" }
-    if ($e.Key -eq "Escape" -and $SheetBox.Visibility -eq "Visible") { $SheetBox.Visibility = "Collapsed"; $Main.Visibility = "Visible" }
+    if ($e.Key -eq "Escape" -and $SheetBox.Visibility -eq "Visible") { $SheetBox.Visibility = "Collapsed"; $Main.Visibility = "Visible"; Center }
 })
 $win.add_Closed({ if (-not $script:answered) { [Console]::Out.WriteLine("exit"); [Console]::Out.Flush() } })
 
@@ -320,39 +445,50 @@ function Begin {
 
 # ---- render a phase to a PNG (for checking the design without showing it)
 if ($Render) {
-    $Root = N "Root"
+    $W = $mon.Width; $H = $mon.Height
+    $Root.Width = $W; $Root.Height = $H
+    Place
     $Dim.Opacity = 1
     switch ($Phase) {
         "sheet"    { $Msg.Text = "You've reached your limit on $App."; $Main.Visibility = "Collapsed"; $SheetBox.Visibility = "Visible" }
-        "pill"     { $Card.Visibility = "Collapsed"; $Dim.Opacity = 0.0; $Pill.Visibility = "Visible"; $Pill.Opacity = 1; $PillScale.ScaleX = 1; $PillScale.ScaleY = 1; $PillText.Text = "Save your work  $([char]0x00B7)  $App closes in 24 s" }
+        "pill"     { $Card.Visibility = "Collapsed"; $Dim.Opacity = 0.0; $Pill.Visibility = "Visible"; $Pill.Opacity = 1; $PillScale.ScaleX = 1; $PillScale.ScaleY = 1; $PillText.Text = "Save your work  $dot  $App closes in 24 s" }
         "finished" { $Msg.Text = "Did you save your work? $App closes now."; $BtnA.Content = "Yes, close $App"; $BtnB.Content = "15 more seconds"; $Count.Visibility = "Visible"; $Count.Text = "Closing in 12 s" }
         "strict"   { $Msg.Text = "You've reached your limit on $App. It closes now."; $BtnB.Visibility = "Collapsed"; $Count.Visibility = "Visible"; $Count.Text = "Closing in 15 s" }
         default    { $Msg.Text = "You've reached your limit on $App." }
     }
     if ($Phase -ne "pill") { $Card.Opacity = 1; $CardScale.ScaleX = 1; $CardScale.ScaleY = 1 }
-    $win.Width = 640; $win.Height = 520
-    $Root.Background = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString($(if ($dark) { "#FF3A3F4A" } else { "#FFB8C4D6" })))
-    $Root.Measure((New-Object System.Windows.Size(640, 520)))
-    $Root.Arrange((New-Object System.Windows.Rect(0, 0, 640, 520)))
+    Center
+    $Root.Measure((New-Object System.Windows.Size($W, $H)))
+    $Root.Arrange((New-Object System.Windows.Rect(0, 0, $W, $H)))
     $Root.UpdateLayout()
-    $bmp = New-Object System.Windows.Media.Imaging.RenderTargetBitmap(1280, 1040, 192, 192, [System.Windows.Media.PixelFormats]::Pbgra32)
-    $bmp.Render($Root)
+    Clip-Glass
+    $Root.UpdateLayout()
+    # what's behind the window, then the popup over it
+    $visual = New-Object System.Windows.Media.DrawingVisual
+    $dc = $visual.RenderOpen()
+    $sharp = Get-Backdrop 1
+    if ($sharp) { $dc.DrawImage($sharp, (New-Object System.Windows.Rect(0, 0, $W, $H))) }
+    $dc.DrawRectangle((New-Object System.Windows.Media.VisualBrush($Root)), $null, (New-Object System.Windows.Rect(0, 0, $W, $H)))
+    $dc.Close()
+    $bmp = New-Object System.Windows.Media.Imaging.RenderTargetBitmap($W, $H, 96, 96, [System.Windows.Media.PixelFormats]::Pbgra32)
+    $bmp.Render($visual)
     $enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
     $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($bmp))
     $fs = [System.IO.File]::Create($Render); $enc.Save($fs); $fs.Close()
     exit
 }
 
-# ---- cover the app's screen (pixels, so mixed-DPI setups line up)
+# ---- cover the app's screen (pixels, so mixed-DPI setups line up), then place the card
 $win.add_SourceInitialized({
-    $scr = if ($Hwnd) { [System.Windows.Forms.Screen]::FromHandle([IntPtr]$Hwnd) } else { [System.Windows.Forms.Screen]::PrimaryScreen }
-    $b = $scr.Bounds
     $h = (New-Object System.Windows.Interop.WindowInteropHelper($win)).Handle
-    [void][ST.Win]::SetWindowPos($h, [IntPtr](-1), $b.X, $b.Y, $b.Width, $b.Height, 0x0010)  # TOPMOST, NOACTIVATE
+    [void][ST.Win]::SetWindowPos($h, [IntPtr](-1), $mon.X, $mon.Y, $mon.Width, $mon.Height, 0x0010)  # TOPMOST, NOACTIVATE
     if ($Kind -eq "toast") {  # no buttons: every click goes to the app underneath
         $ex = [ST.Win]::GetWindowLong($h, -20)
         [void][ST.Win]::SetWindowLong($h, -20, ($ex -bor 0x20 -bor 0x08000000 -bor 0x80))  # TRANSPARENT, NOACTIVATE, TOOLWINDOW
     }
+    $src = [System.Windows.PresentationSource]::FromVisual($win)
+    if ($src) { $script:dip = $src.CompositionTarget.TransformToDevice.M11 }
+    Place
 })
 $win.add_ContentRendered({
     if ($Kind -ne "toast") {

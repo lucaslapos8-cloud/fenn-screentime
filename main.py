@@ -488,6 +488,8 @@ def limit_used(day, key):
 
 def show_popup(kind, key, hwnd=0, seconds=None, preview=False):
     name = db.name_of(key) if key else "Example app"
+    if key and kind != "toast":
+        R.kills.pop(key, None)  # the popup decides now; nothing closes behind its back
     try:
         POPUP.show(kind, name, accent(), app.dark, hwnd, LIMIT_SECONDS.get(kind, 15) if seconds is None else seconds,
                    {"key": key, "preview": preview, "hwnd": int(hwnd or 0)})
@@ -571,12 +573,20 @@ def close_app(key, force):
 
 
 def finish_kills():
+    """Strict's force-close, 5 s after the normal close. Never silently: if
+    the app is in front again by then (a tray app like Discord reopened from
+    the tray is the same process), the kill is dropped and the "reached
+    today's limit" popup shows first; it closes the app again afterwards."""
     now = time.monotonic()
     for key, (when, pids) in list(R.kills.items()):
         if now < when:
             continue
         R.kills.pop(key, None)
         left = winapi.alive(pids)
+        fg = winapi.foreground()
+        if left and fg is not None and fg.pid in left:
+            R.cooldown.pop(key, None)  # let check_limit show the popup at once
+            continue
         if left:
             killed, refused = winapi.kill(left)
             if refused:
