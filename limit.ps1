@@ -89,14 +89,14 @@ if ($preview) {
 }
 
 # ---- the backdrop: a small, blurred photo of what's under the popup
-function Get-Backdrop([int]$div = 8) {
+function Get-Backdrop([int]$div = 8, [int]$pad = 0) {
     try {
-        $bmp = New-Object System.Drawing.Bitmap($tgt.Width, $tgt.Height)
+        $bmp = New-Object System.Drawing.Bitmap(($tgt.Width + 2 * $pad), ($tgt.Height + 2 * $pad))
         $g = [System.Drawing.Graphics]::FromImage($bmp)
-        $g.CopyFromScreen($tgt.X, $tgt.Y, 0, 0, $bmp.Size)
+        $g.CopyFromScreen(($tgt.X - $pad), ($tgt.Y - $pad), 0, 0, $bmp.Size)
         $g.Dispose()
         # shrink (a cheap, strong blur) and lift the colours ~70% like macOS vibrancy
-        $sw = [math]::Max(1, [int]($tgt.Width / $div)); $sh = [math]::Max(1, [int]($tgt.Height / $div))
+        $sw = [math]::Max(1, [int]($bmp.Width / $div)); $sh = [math]::Max(1, [int]($bmp.Height / $div))
         $small = New-Object System.Drawing.Bitmap($sw, $sh)
         $g2 = [System.Drawing.Graphics]::FromImage($small)
         $g2.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBilinear
@@ -122,7 +122,8 @@ function Get-Backdrop([int]$div = 8) {
     } catch { return $null }
 }
 $shot = Get-Backdrop 12
-$haze = Get-Backdrop 20   # even softer, for the whole window behind the card
+$PAD = 60                    # pixels photographed around the window, so its blur doesn't fade at the edges
+$haze = Get-Backdrop 20 $PAD  # even softer, for the whole window behind the card
 
 $xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -193,9 +194,12 @@ $xaml = @"
     <Geometry x:Key="Sand">M13.5,44.5 C15,38.5 19.5,35.5 22,34.5 C24.5,35.5 29,38.5 30.5,44.5 Z</Geometry>
   </Window.Resources>
   <Grid x:Name="Root">
-    <Image x:Name="WinBlur" Stretch="Fill" Opacity="0" RenderOptions.BitmapScalingMode="Linear" IsHitTestVisible="False">
-      <Image.Effect><BlurEffect Radius="34" KernelType="Gaussian"/></Image.Effect>
-    </Image>
+    <Grid x:Name="BlurHost" IsHitTestVisible="False">
+      <Image x:Name="WinBlur" Stretch="Fill" Opacity="0" RenderOptions.BitmapScalingMode="Linear"
+             HorizontalAlignment="Left" VerticalAlignment="Top">
+        <Image.Effect><BlurEffect Radius="34" KernelType="Gaussian"/></Image.Effect>
+      </Image>
+    </Grid>
     <Rectangle x:Name="Dim" Fill="{VEIL}" RadiusX="9" RadiusY="9" Opacity="0"/>
     <Image x:Name="Backdrop" Stretch="Fill" Opacity="0" RenderOptions.BitmapScalingMode="Linear" IsHitTestVisible="False">
       <Image.Effect><BlurEffect Radius="24" KernelType="Gaussian"/></Image.Effect>
@@ -255,7 +259,7 @@ $xaml = @"
 foreach ($k in $C.Keys) { $xaml = $xaml.Replace("{$k}", $C[$k]) }
 $win = [Windows.Markup.XamlReader]::Parse($xaml)
 function N([string]$name) { $win.FindName($name) }
-$Root = N "Root"; $Dim = N "Dim"; $Backdrop = N "Backdrop"; $WinBlur = N "WinBlur"
+$Root = N "Root"; $Dim = N "Dim"; $Backdrop = N "Backdrop"; $WinBlur = N "WinBlur"; $BlurHost = N "BlurHost"
 $Card = N "Card"; $CardScale = N "CardScale"; $CardSize = N "CardSize"; $Msg = N "Msg"; $Count = N "Count"; $Title = N "Title"
 $Main = N "Main"; $BtnA = N "BtnA"; $BtnB = N "BtnB"; $SheetBox = N "SheetBox"
 $Pill = N "Pill"; $PillScale = N "PillScale"; $PillText = N "PillText"; $PillBtn = N "PillBtn"
@@ -276,7 +280,12 @@ function Place {
     $s = $script:dip
     $script:area = New-Object System.Windows.Rect(0, 0, ($tgt.Width / $s), ($tgt.Height / $s))
     $a = $script:area
-    $WinBlur.Clip = New-Object System.Windows.Media.RectangleGeometry($a, 9, 9)
+    # the blurred picture is the window plus a margin; its blurry edges fall
+    # outside, and the host cuts it to the window's rounded shape
+    $pd = $PAD / $s
+    $WinBlur.Margin = New-Object System.Windows.Thickness((-$pd), (-$pd), 0, 0)
+    $WinBlur.Width = $a.Width + 2 * $pd; $WinBlur.Height = $a.Height + 2 * $pd
+    $BlurHost.Clip = New-Object System.Windows.Media.RectangleGeometry($a, 9, 9)
     # a smaller window gets a smaller card (down to 78%), a big one keeps the full size
     $fit = [math]::Min(1.0, [math]::Min(($a.Width - 32) / 340.0, ($a.Height - 32) / 400.0))
     $fit = [math]::Max(0.78, $fit)
@@ -561,7 +570,7 @@ function Refresh-Glass {
     $t.add_Tick({
         param($sender, $e)
         $sender.Stop()
-        $s1 = Get-Backdrop 12; $s2 = Get-Backdrop 20
+        $s1 = Get-Backdrop 12; $s2 = Get-Backdrop 20 $PAD
         if ($s1) { $Backdrop.Source = $s1 }
         if ($s2) { $WinBlur.Source = $s2 }
         $hh = (New-Object System.Windows.Interop.WindowInteropHelper($win)).Handle
