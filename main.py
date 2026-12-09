@@ -45,7 +45,8 @@ GAP = 12
 RANGES = ["day", "week", "month"]
 IDLE_CHOICES = [1, 2, 5, 10, 15, 30]
 GOAL_CHOICES = [0, 60, 120, 180, 240, 360, 480]
-LIMIT_CHOICES = [0, 15, 30, 60, 120, 180, 240]
+LIMIT_CHOICES = [0, 15, 30, 60, 120, 180, 240, 0.05]  # TEST: the last one is 3 seconds, for trying limits out
+LIMIT_LABELS = ["Off", "15 m", "30 m", "1 h", "2 h", "3 h", "4 h", "3 s (test)"]
 RETENTION_CHOICES = [90, 365, 0]
 NICE = [15, 30, 60, 120, 180, 240, 360, 480, 600, 720, 960, 1440]
 GRID_STEP = {15: 5, 30: 15, 60: 30, 120: 60, 180: 60, 240: 120, 360: 120,
@@ -451,6 +452,10 @@ def protected(key):
     return key in PROTECTED or key.startswith("~") or path.startswith(WINDIR)
 
 
+def limit_text(minutes):
+    return "%d s" % round(minutes * 60) if minutes < 1 else store.fmt_dur(minutes * 60)
+
+
 def limit_of(key):
     """Today's limit in minutes for an app, 0 when none (or it expired)."""
     lim = S["limits"].get(key)
@@ -459,7 +464,7 @@ def limit_of(key):
     until = lim.get("until")
     if until and until < R.cur_ds:
         return 0
-    return int(lim.get("min") or 0)
+    return float(lim.get("min") or 0)
 
 
 def drop_expired_limits():
@@ -513,7 +518,7 @@ def check_limit(day, key, fg, site=None):
         if key not in day["alerted"]:
             day["alerted"].append(key)
             db.mark(R.cur_ds)
-            fire_alert("%s reached its limit of %s" % (db.name_of(key), store.fmt_dur(lim * 60)))
+            fire_alert("%s reached its limit of %s" % (db.name_of(key), limit_text(lim)))
         return
     if POPUP.busy() or time.monotonic() < R.cooldown.get(key, 0.0):
         return
@@ -1249,7 +1254,7 @@ def view_app(w):
                       "Windows.", "small", "dim"))
     else:
         cur = S["limits"].get(key)
-        kids.append(fenn.chips("limit", ["Off", "15 m", "30 m", "1 h", "2 h", "3 h", "4 h"],
+        kids.append(fenn.chips("limit", LIMIT_LABELS,
                                nearest_index(LIMIT_CHOICES, cur["min"] if cur else 0)))
         if cur:
             kids.append(label_text("Keep this limit"))
@@ -1324,7 +1329,7 @@ def limit_span_text(lim):
 
 
 def limit_row(w, key, used, lim):
-    limit_min = int(lim.get("min") or 0)
+    limit_min = float(lim.get("min") or 0)
     h = 52
     cv = d.Canvas(w, h)
     d.panel(cv, 0, 0, w, h, app.dark, radius=12)
@@ -1333,7 +1338,7 @@ def limit_row(w, key, used, lim):
     p = used / eff if eff > 0 else 0.0
     col = {"green": d.GREEN, "orange": d.ORANGE, "red": d.RED}[progress_color(p)]
     right = w - 14
-    ttxt = "%s / %s" % (store.fmt_dur(used), store.fmt_dur(limit_min * 60))
+    ttxt = "%s / %s" % (store.fmt_dur(used) if limit_min >= 1 else "%d s" % used, limit_text(limit_min))
     if st.get("ignored"):
         ttxt += " \u00b7 ignored today"
     elif st.get("extra"):

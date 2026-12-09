@@ -398,7 +398,7 @@ def merge_settings(raw):
     if isinstance(lim, dict):
         for k, v in lim.items():
             if isinstance(v, dict):  # {"min": 60, "span": "always|today|7|30", "until": "YYYY-MM-DD" or None}
-                m = int(_num(v.get("min")))
+                m = _num(v.get("min"))  # minutes; 0.05 is the 3-second test limit
                 until = v.get("until") if isinstance(v.get("until"), str) and to_date(v.get("until")) else None
                 span = v.get("span") if v.get("span") in LIMIT_SPANS else ("always" if until is None else "today")
             else:  # 1.0 builds stored plain minutes
