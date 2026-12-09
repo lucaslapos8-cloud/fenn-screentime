@@ -251,7 +251,8 @@ Nook contributors).
 - The popup's blur reaches every edge of a maximized or fullscreen window, with
   square corners where the window has none.
 - The "5 minutes left" pill (and the card after "Save my work") is centred on
-  the window again.
+  the window again, and is a true capsule (round ends, like Fenn's island)
+  with a matching round Done button.
 
 **1.0.0**
 - First release: day, week and month graphs by category, app icons, app

@@ -216,6 +216,15 @@ $xaml = @"
         <Trigger Property="IsPressed" Value="True"><Setter TargetName="B" Property="Opacity" Value="0.68"/></Trigger>
       </ControlTemplate.Triggers>
     </ControlTemplate>
+    <ControlTemplate x:Key="SmallPill" TargetType="Button">
+      <Border x:Name="B" Background="{TemplateBinding Background}" CornerRadius="18" Padding="{TemplateBinding Padding}">
+        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      </Border>
+      <ControlTemplate.Triggers>
+        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Opacity" Value="0.86"/></Trigger>
+        <Trigger Property="IsPressed" Value="True"><Setter TargetName="B" Property="Opacity" Value="0.68"/></Trigger>
+      </ControlTemplate.Triggers>
+    </ControlTemplate>
     <ControlTemplate x:Key="RowTop" TargetType="Button">
       <Border x:Name="B" Background="Transparent" Height="46" CornerRadius="16,16,0,0">
         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
@@ -313,7 +322,7 @@ $xaml = @"
       </StackPanel>
     </Border>
     <Border x:Name="Pill" Visibility="Collapsed" VerticalAlignment="Top" HorizontalAlignment="Left"
-            CornerRadius="26" Background="{TINT}" BorderBrush="{RIM}" BorderThickness="1" Padding="16,9,9,9"
+            MinHeight="44" CornerRadius="22" Background="{TINT}" BorderBrush="{RIM}" BorderThickness="1" Padding="16,5,5,5"
             RenderTransformOrigin="0.5,0.5" Opacity="0">
       <Border.RenderTransform><ScaleTransform x:Name="PillScale" ScaleX="0.82" ScaleY="0.82"/></Border.RenderTransform>
       <Border.Effect><DropShadowEffect BlurRadius="30" ShadowDepth="6" Opacity="0.32" Color="#000000"/></Border.Effect>
@@ -325,7 +334,7 @@ $xaml = @"
           </Canvas>
         </Viewbox>
         <TextBlock x:Name="PillText" FontSize="14" Foreground="{TEXT}" VerticalAlignment="Center" Margin="10,0,14,0"/>
-        <Button x:Name="PillBtn" Style="{StaticResource Primary}" Content="Done" Height="34" Padding="18,0" FontSize="13.5"/>
+        <Button x:Name="PillBtn" Style="{StaticResource Primary}" Template="{StaticResource SmallPill}" Content="Done" Height="36" Padding="18,0" FontSize="13.5"/>
       </StackPanel>
     </Border>
   </Grid>
@@ -391,6 +400,8 @@ function Center {
     $Card.Margin = New-Object System.Windows.Thickness([math]::Max(8, $x), [math]::Max(8, $y), 0, 0)
     $Pill.Measure((New-Object System.Windows.Size([double]::PositiveInfinity, [double]::PositiveInfinity)))
     $pw = $Pill.DesiredSize.Width
+    # a true capsule: ends exactly half the height (a bigger radius squashes the curve)
+    $Pill.CornerRadius = New-Object System.Windows.CornerRadius(($Pill.DesiredSize.Height / 2))
     $Pill.Margin = New-Object System.Windows.Thickness([math]::Max(8, $a.X + ($a.Width - $pw) / 2), ($a.Y + 16), 0, 0)
 }
 
@@ -398,7 +409,7 @@ function Center {
 function Clip-Glass {
     $group = New-Object System.Windows.Media.GeometryGroup
     $op = 0.0
-    foreach ($pair in @(@($Card, 26.0), @($Pill, 26.0))) {
+    foreach ($pair in @(@($Card, 26.0), @($Pill, ($Pill.ActualHeight / 2)))) {
         $el = $pair[0]
         if ($el.Visibility -ne "Visible" -or $el.Opacity -le 0.01 -or $el.ActualWidth -le 0) { continue }
         try {
