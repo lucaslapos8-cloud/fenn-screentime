@@ -37,9 +37,18 @@ Add-Type -Namespace ST -Name Win -MemberDefinition @"
 [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr h, int i, int v);
 [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
 [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+[DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
 [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
 [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr h);
+[DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+[DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr h, uint affinity);
 "@
+# Measure and draw in real pixels (the screen may be scaled to 125%...): this
+# must happen before WPF or Windows Forms look at the screen.
+try { if (-not [ST.Win]::SetProcessDpiAwarenessContext([IntPtr](-4))) { [void][ST.Win]::SetProcessDPIAware() } }
+catch { try { [void][ST.Win]::SetProcessDPIAware() } catch { } }
 
 $dark = $Theme -ne "light"
 $C = @{
@@ -55,28 +64,33 @@ $C = @{
     VEIL   = $(if ($dark) { "#47000000" } else { "#40FFFFFF" })   # over the blurred window
 }
 
-# ---- where: the app's window on its screen (pixels), else the screen's middle
-$scr = if ($Hwnd) { [System.Windows.Forms.Screen]::FromHandle([IntPtr]$Hwnd) } else { [System.Windows.Forms.Screen]::PrimaryScreen }
-$mon = $scr.Bounds
-$tgt = $null
-if ($Hwnd -and [ST.Win]::IsWindowVisible([IntPtr]$Hwnd) -and -not [ST.Win]::IsIconic([IntPtr]$Hwnd)) {
+# ---- where: exactly over the app's window (pixels). A preview has no app:
+# a window-sized area in the middle of the main screen, on top of everything.
+function Get-Target {
+    if (-not $Hwnd) { return $null }
+    $hw = [IntPtr]$Hwnd
+    if (-not [ST.Win]::IsWindowVisible($hw) -or [ST.Win]::IsIconic($hw)) { return $null }
     $r = New-Object ST.Win+RECT
-    if ([ST.Win]::GetWindowRect([IntPtr]$Hwnd, [ref]$r)) {
-        $x1 = [math]::Max($r.L, $mon.X); $y1 = [math]::Max($r.T, $mon.Y)
-        $x2 = [math]::Min($r.R, $mon.Right); $y2 = [math]::Min($r.B, $mon.Bottom)
-        if ($x2 - $x1 -ge 200 -and $y2 - $y1 -ge 160) { $tgt = New-Object System.Drawing.Rectangle($x1, $y1, ($x2 - $x1), ($y2 - $y1)) }
-    }
+    if (-not [ST.Win]::GetWindowRect($hw, [ref]$r)) { return $null }
+    if ($r.R - $r.L -lt 200 -or $r.B - $r.T -lt 160) { return $null }
+    return New-Object System.Drawing.Rectangle($r.L, $r.T, ($r.R - $r.L), ($r.B - $r.T))
 }
-if (-not $tgt) { $tgt = $mon }   # no window to sit on (a preview): the whole screen
+$tgt = Get-Target
+$preview = -not $tgt
+if ($preview) {
+    $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $pw = [math]::Min($wa.Width, [int]($wa.Width * 0.6)); $ph = [math]::Min($wa.Height, [int]($wa.Height * 0.66))
+    $tgt = New-Object System.Drawing.Rectangle(($wa.X + ($wa.Width - $pw) / 2), ($wa.Y + ($wa.Height - $ph) / 2), $pw, $ph)
+}
 
-# ---- the backdrop: a small, blurred photo of the screen (before we show anything)
+# ---- the backdrop: a small, blurred photo of what's under the popup
 function Get-Backdrop([int]$div = 8) {
     try {
-        $bmp = New-Object System.Drawing.Bitmap($mon.Width, $mon.Height)
+        $bmp = New-Object System.Drawing.Bitmap($tgt.Width, $tgt.Height)
         $g = [System.Drawing.Graphics]::FromImage($bmp)
-        $g.CopyFromScreen($mon.X, $mon.Y, 0, 0, $bmp.Size)
+        $g.CopyFromScreen($tgt.X, $tgt.Y, 0, 0, $bmp.Size)
         $g.Dispose()
-        $small = New-Object System.Drawing.Bitmap($bmp, [int]($mon.Width / $div), [int]($mon.Height / $div))
+        $small = New-Object System.Drawing.Bitmap($bmp, [math]::Max(1, [int]($tgt.Width / $div)), [math]::Max(1, [int]($tgt.Height / $div)))
         $bmp.Dispose()
         $hb = $small.GetHbitmap()
         $src = [System.Windows.Interop.Imaging]::CreateBitmapSourceFromHBitmap($hb, [IntPtr]::Zero, [System.Windows.Int32Rect]::Empty,
@@ -159,12 +173,10 @@ $xaml = @"
     <Geometry x:Key="Sand">M13.5,44.5 C15,38.5 19.5,35.5 22,34.5 C24.5,35.5 29,38.5 30.5,44.5 Z</Geometry>
   </Window.Resources>
   <Grid x:Name="Root">
-    <Image x:Name="WinBlur" Stretch="Fill" Opacity="0" RenderOptions.BitmapScalingMode="Linear" IsHitTestVisible="False"
-           HorizontalAlignment="Left" VerticalAlignment="Top">
+    <Image x:Name="WinBlur" Stretch="Fill" Opacity="0" RenderOptions.BitmapScalingMode="Linear" IsHitTestVisible="False">
       <Image.Effect><BlurEffect Radius="24" KernelType="Gaussian"/></Image.Effect>
     </Image>
-    <Rectangle x:Name="Dim" Fill="{VEIL}" RadiusX="9" RadiusY="9" Opacity="0"
-               HorizontalAlignment="Left" VerticalAlignment="Top"/>
+    <Rectangle x:Name="Dim" Fill="{VEIL}" RadiusX="9" RadiusY="9" Opacity="0"/>
     <Image x:Name="Backdrop" Stretch="Fill" Opacity="0" RenderOptions.BitmapScalingMode="Linear" IsHitTestVisible="False">
       <Image.Effect><BlurEffect Radius="14" KernelType="Gaussian"/></Image.Effect>
     </Image>
@@ -242,14 +254,8 @@ $script:timer.Interval = [TimeSpan]::FromSeconds(1)
 # ---- layout: centre the card on the app's window, sized to it
 function Place {
     $s = $script:dip
-    $script:area = New-Object System.Windows.Rect((($tgt.X - $mon.X) / $s), (($tgt.Y - $mon.Y) / $s), ($tgt.Width / $s), ($tgt.Height / $s))
+    $script:area = New-Object System.Windows.Rect(0, 0, ($tgt.Width / $s), ($tgt.Height / $s))
     $a = $script:area
-    $Dim.Margin = New-Object System.Windows.Thickness($a.X, $a.Y, 0, 0)
-    $Dim.Width = $a.Width; $Dim.Height = $a.Height
-    $Backdrop.Width = $mon.Width / $s; $Backdrop.Height = $mon.Height / $s
-    $Backdrop.HorizontalAlignment = "Left"; $Backdrop.VerticalAlignment = "Top"
-    # the app's window, blurred: the whole screen photo, shown only over the window
-    $WinBlur.Width = $mon.Width / $s; $WinBlur.Height = $mon.Height / $s
     $WinBlur.Clip = New-Object System.Windows.Media.RectangleGeometry($a, 9, 9)
     # a smaller window gets a smaller card (down to 78%), a big one keeps the full size
     $fit = [math]::Min(1.0, [math]::Min(($a.Width - 32) / 340.0, ($a.Height - 32) / 400.0))
@@ -459,7 +465,7 @@ function Begin {
 
 # ---- render a phase to a PNG (for checking the design without showing it)
 if ($Render) {
-    $W = $mon.Width; $H = $mon.Height
+    $W = $tgt.Width; $H = $tgt.Height
     $Root.Width = $W; $Root.Height = $H
     Place
     $Dim.Opacity = 1
@@ -493,18 +499,26 @@ if ($Render) {
     exit
 }
 
-# ---- cover the app's screen (pixels, so mixed-DPI setups line up), then place the card
+# ---- sit exactly on the app's window, owned by it
+function Fit-Window {
+    $h = (New-Object System.Windows.Interop.WindowInteropHelper($win)).Handle
+    if (-not $h -or $h -eq [IntPtr]::Zero) { return }
+    $after = $(if ($preview) { [IntPtr](-1) } else { [IntPtr]::Zero })     # preview: topmost
+    $flags = $(if ($preview) { 0x0010 } else { 0x0014 })                   # NOACTIVATE (+ NOZORDER when owned)
+    [void][ST.Win]::SetWindowPos($h, $after, $tgt.X, $tgt.Y, $tgt.Width, $tgt.Height, $flags)
+    $dpi = [ST.Win]::GetDpiForWindow($h)
+    if ($dpi -gt 0) { $script:dip = $dpi / 96.0 }
+    Place
+}
 $win.add_SourceInitialized({
     $h = (New-Object System.Windows.Interop.WindowInteropHelper($win)).Handle
-    [void][ST.Win]::SetWindowPos($h, [IntPtr](-1), $mon.X, $mon.Y, $mon.Width, $mon.Height, 0x0010)  # TOPMOST, NOACTIVATE
     if ($Kind -eq "toast") {  # no buttons: every click goes to the app underneath
         $ex = [ST.Win]::GetWindowLong($h, -20)
         [void][ST.Win]::SetWindowLong($h, -20, ($ex -bor 0x20 -bor 0x08000000 -bor 0x80))  # TRANSPARENT, NOACTIVATE, TOOLWINDOW
     }
-    $src = [System.Windows.PresentationSource]::FromVisual($win)
-    if ($src) { $script:dip = $src.CompositionTarget.TransformToDevice.M11 }
-    Place
+    Fit-Window
 })
+$win.add_DpiChanged({ Fit-Window })
 $win.add_ContentRendered({
     if ($Kind -ne "toast") {
         $h = (New-Object System.Windows.Interop.WindowInteropHelper($win)).Handle
@@ -512,6 +526,57 @@ $win.add_ContentRendered({
     }
     Begin
 })
+
+# ---- follow the app's window: moved or resized -> refit; hidden -> hide too
+$script:nextShot = [DateTime]::Now.AddSeconds(1)
+$script:shooting = $false
+function Refresh-Glass {
+    # Photograph what's under us without photographing ourselves: hide this
+    # window from screen capture for a moment (screenshots still show it).
+    $h = (New-Object System.Windows.Interop.WindowInteropHelper($win)).Handle
+    if (-not [ST.Win]::SetWindowDisplayAffinity($h, 0x11)) { return }   # WDA_EXCLUDEFROMCAPTURE (Windows 10 2004+)
+    $script:shooting = $true
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds(60)
+    $t.add_Tick({
+        param($sender, $e)
+        $sender.Stop()
+        $s1 = Get-Backdrop 8; $s2 = Get-Backdrop 16
+        if ($s1) { $Backdrop.Source = $s1 }
+        if ($s2) { $WinBlur.Source = $s2 }
+        $hh = (New-Object System.Windows.Interop.WindowInteropHelper($win)).Handle
+        [void][ST.Win]::SetWindowDisplayAffinity($hh, 0)
+        $script:shooting = $false
+    })
+    $t.Start()
+}
+$follow = New-Object System.Windows.Threading.DispatcherTimer
+$follow.Interval = [TimeSpan]::FromMilliseconds(100)
+$follow.add_Tick({
+    if ($preview -or $script:answered) { return }
+    if (-not [ST.Win]::IsWindow([IntPtr]$Hwnd)) { $win.Close(); return }   # the app closed: nothing left to ask
+    $now = Get-Target
+    if (-not $now) {                      # minimized or hidden (in the tray): out of the way
+        if ($win.Visibility -eq "Visible") { $win.Visibility = "Hidden" }
+        return
+    }
+    if ($win.Visibility -ne "Visible") { $win.Visibility = "Visible"; $script:nextShot = [DateTime]::Now }
+    if ($now.X -ne $tgt.X -or $now.Y -ne $tgt.Y -or $now.Width -ne $tgt.Width -or $now.Height -ne $tgt.Height) {
+        $script:tgt = $now
+        Fit-Window
+        $script:nextShot = [DateTime]::Now.AddMilliseconds(250)   # once it settles, a fresh blur
+        return
+    }
+    if (-not $script:shooting -and [DateTime]::Now -ge $script:nextShot -and ($Dim.Opacity -gt 0.05 -or $Card.Opacity -gt 0.05 -or $Pill.Opacity -gt 0.05)) {
+        $script:nextShot = [DateTime]::Now.AddSeconds(1)
+        Refresh-Glass
+    }
+})
+if (-not $preview) {
+    (New-Object System.Windows.Interop.WindowInteropHelper($win)).Owner = [IntPtr]$Hwnd
+    $win.Topmost = $false
+}
+$follow.Start()
 $wpf = New-Object System.Windows.Application
 $wpf.ShutdownMode = "OnMainWindowClose"
 [void]$wpf.Run($win)
