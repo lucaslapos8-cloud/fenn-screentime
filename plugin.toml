@@ -10,4 +10,4 @@ run = ["python", "main.py"]
 page_size = [640, 480]
 description = "Screen time like on your phone: hours per app, day, week and month graphs by category, app icons, a daily goal and app limits."
 author = "Lujlap"
-version = "1.0.2"
+version = "1.0.3"

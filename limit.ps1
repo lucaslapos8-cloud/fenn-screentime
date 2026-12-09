@@ -82,6 +82,24 @@ public static IntPtr Snap(int x, int y, int w, int h, int dw, int dh) {
     ReleaseDC(IntPtr.Zero, scr);
     return bmp;
 }
+// Told, not polling: Windows reports when the app's windows move, resize,
+// show/hide (a browser swapping its page window) or minimize.
+public delegate void WinEventProc(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time);
+[DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEventProc proc, uint pid, uint tid, uint flags);
+[DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+static WinEventProc keepProc;
+public static volatile bool Moved = true;
+public static void Watch(IntPtr h) {
+    uint pid; uint tid = GetWindowThreadProcessId(h, out pid);
+    if (tid == 0) return;
+    keepProc = new WinEventProc(OnWinEvent);
+    SetWinEventHook(0x8002, 0x8003, IntPtr.Zero, keepProc, pid, tid, 0);  // shown / hidden
+    SetWinEventHook(0x800B, 0x800B, IntPtr.Zero, keepProc, pid, tid, 0);  // moved or resized
+    SetWinEventHook(0x0016, 0x0017, IntPtr.Zero, keepProc, pid, 0, 0);    // minimized / restored
+}
+static void OnWinEvent(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time) {
+    if (idObject == 0) Moved = true;
+}
 // Chromium browsers: the visible page of the active tab is a child window
 public static RECT PageRect(IntPtr top) {
     RECT best = new RECT(); long area = 0;
@@ -772,8 +790,20 @@ function Refresh-Glass {
     $t.Start()
 }
 $follow = New-Object System.Windows.Threading.DispatcherTimer
-$follow.Interval = [TimeSpan]::FromMilliseconds(100)
+$follow.Interval = [TimeSpan]::FromMilliseconds(16)     # cheap: real work only when Windows says so
+$script:nextPoll = [DateTime]::Now
 $follow.add_Tick({
+    $t = [DateTime]::Now
+    if (-not [ST.Win]::Moved -and $t -lt $script:nextPoll) {
+        if (-not $script:shooting -and $t -ge $script:nextShot -and -not $preview -and -not $script:answered -and
+            $win.Visibility -eq "Visible" -and ($Dim.Opacity -gt 0.05 -or $Card.Opacity -gt 0.05 -or $Pill.Opacity -gt 0.05)) {
+            $script:nextShot = $t.AddSeconds(1)
+            Refresh-Glass
+        }
+        return
+    }
+    [ST.Win]::Moved = $false
+    $script:nextPoll = $t.AddMilliseconds(250)          # and a plain check now and then
     if ($script:parentProc -and $script:parentProc.HasExited) {   # nobody would read the answer
         $script:answered = $true; $win.Close(); return
     }
@@ -800,6 +830,7 @@ $follow.add_Tick({
 if (-not $preview) {
     (New-Object System.Windows.Interop.WindowInteropHelper($win)).Owner = [IntPtr]$Hwnd
     $win.Topmost = $false
+    try { [ST.Win]::Watch([IntPtr]$Hwnd) } catch { }   # without it, the 250 ms check still follows
 }
 $follow.Start()
 if ($script:wpf) { $wpf = $script:wpf } else { $wpf = New-Object System.Windows.Application }

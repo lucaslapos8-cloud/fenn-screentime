@@ -48,7 +48,8 @@ class Helper(object):
     """browser.ps1 as a long-running child. ask() never blocks: answers arrive
     on a reader thread and latest() returns the newest one for a window."""
 
-    def __init__(self, log=None):
+    def __init__(self, log=None, on_change=None):
+        self.on_change = on_change   # called (reader thread) with the hwnd when its site changes
         self.proc = None
         self.lock = threading.Lock()
         self.answers = {}      # hwnd -> (site, private, monotonic time)
@@ -74,7 +75,13 @@ class Helper(object):
                         hwnd = int(parts[1])
                     except ValueError:
                         continue
+                    old = self.answers.get(hwnd)
                     self.answers[hwnd] = (parts[2], parts[3] == "1", time.monotonic())
+                    if self.on_change and (old is None or old[:2] != (parts[2], parts[3] == "1")):
+                        try:
+                            self.on_change(hwnd)
+                        except Exception:
+                            pass
         except (OSError, ValueError):
             pass
 

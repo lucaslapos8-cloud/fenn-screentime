@@ -88,7 +88,7 @@ class Popup(object):
             "kind": kind, "app": app_name, "accent": accent, "theme": "dark" if dark else "light",
             "hwnd": int(hwnd or 0), "seconds": int(seconds), "page": bool(page)}).encode("utf-8")).decode("ascii")
         proc, self.spare = self.spare, None
-        self.spare_after = time.monotonic() + 4.0
+        self.spare_after = time.monotonic() + 1.5
         if proc is None or proc.poll() is not None:
             proc = self._spawn(["-Standby"])  # none ready: the same thing, just slower
         try:

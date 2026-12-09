@@ -16,6 +16,7 @@ sys.path.insert(0, HERE)
 import fenn
 import draw as d
 import audio
+import events
 import icons
 import popup
 import sites
@@ -31,12 +32,13 @@ for _stream in (sys.stdout, sys.stdin):  # Fenn talks UTF-8; app names can be in
 app = fenn.Plugin()
 db = store.Store(app)
 ICONS = icons.Icons(app.data_dir)
-HELPER = sites.Helper()
+HELPER = sites.Helper(on_change=lambda hwnd: app._inbox.put({"type": "site_changed", "hwnd": hwnd}))
 AUDIO = audio.Audio()
 MEDIA = audio.Media()
 POPUP = popup.Popup(lambda kind, answer, info: app._inbox.put(
     {"type": "limit_answer", "kind": kind, "answer": answer, "info": info}))
 SICONS = sites.SiteIcons(app.data_dir)
+EVENTS = events.Events(lambda kind, hwnd: app._inbox.put({"type": "win_event", "kind": kind, "hwnd": hwnd}))
 FIRST_RUN = db.load()
 S = db.settings  # mutated in place, never reassigned
 
@@ -104,6 +106,7 @@ R.watching = []      # names of apps being watched in another window right now
 R.expanded = set()   # browsers whose websites are open in the lists
 R.cooldown = {}      # (app key, window) -> monotonic time before which no new popup opens there
 R.kills = {}         # app key -> (monotonic time, pids) to force-close if still running
+R.reask = []         # (monotonic time, hwnd, browser kind): read the address bar again then
 R.tabclose = {}      # ("web:<site>", browser hwnd) -> give-up time: close that tab when it is in front
 R.forget_armed = 0.0
 R.strict_pending = False
@@ -582,6 +585,73 @@ def fast_tick():
             check_limit(db.day(R.cur_ds), key, fg, got[0])
     except Exception:
         log_err("fast")
+
+
+def instant_check():
+    """Windows told us something changed (another window in front, a browser
+    tab switched or loaded): check the limits now instead of at the next tick."""
+    if S["paused"] or not S["limits"]:
+        return
+    fg = winapi.foreground()
+    if fg is None or winapi.is_locked(fg):
+        return
+    if fg.key.startswith("~") or fg.key in S["ignored"] or fg.key in store.DEFAULT_IGNORED:
+        return
+    day = db.day(R.cur_ds)
+    if limit_of(fg.key) and not POPUP.busy(fg.hwnd):
+        check_limit(day, fg.key, fg)
+    kind = sites.browser_kind(fg.path) if (fg.path and not fg.aumid and S["sites"]) else None
+    if kind and site_limits():
+        EVENTS.watch_pid(fg.pid)                 # its tab switches are reported from now on
+        HELPER.ask(fg.hwnd, kind, every=0.05)    # the answer comes back as site_changed
+        got = HELPER.latest(fg.hwnd, max_age=1.5)
+        if got and not got[1] and got[0]:
+            key = "web:" + (db.web_app_of(got[0]) or got[0])
+            if limit_of(key) and not POPUP.busy(fg.hwnd):
+                check_limit(day, key, fg, got[0])
+
+
+@app.on_message("win_event")
+def on_win_event(msg):
+    try:
+        if msg.get("kind") == "title":
+            hwnd = msg.get("hwnd")
+            fg = winapi.foreground()
+            # only the front window, or one with a website popup on it, matters
+            if not (fg is not None and fg.hwnd == hwnd) and not any(
+                    i.get("hwnd") == hwnd for _, i in POPUP.popups()):
+                return
+            info = fg if fg is not None and fg.hwnd == hwnd else winapi.window_info(hwnd)
+            path = info.path if info is not None else ""
+            kind = sites.browser_kind(path) if path else None
+            if kind and S["sites"] and site_limits():
+                # the title changes a moment before the address bar does: read it now and a few times more
+                HELPER.ask(hwnd, kind, every=0.05)
+                now = time.monotonic()
+                R.reask = [r for r in R.reask if r[1] != hwnd] + [(now + d, hwnd, kind) for d in (0.08, 0.2, 0.45)]
+            return
+        instant_check()
+    except Exception:
+        log_err("event")
+
+
+@app.on_message("site_changed")
+def on_site_changed(msg):
+    try:
+        watch_site_popup()
+        instant_check()
+    except Exception:
+        log_err("site event")
+
+
+def reask_tick():
+    if not R.reask:
+        return
+    now = time.monotonic()
+    due = [r for r in R.reask if r[0] <= now]
+    R.reask = [r for r in R.reask if r[0] > now]
+    for _, hwnd, kind in due:
+        HELPER.ask(hwnd, kind, every=0.0)
 
 
 def close_tab_later(key, hwnd):
@@ -1993,6 +2063,7 @@ def on_page_close(msg):
 def on_shutdown(msg):
     HELPER.stop()
     POPUP.close()
+    EVENTS.stop()
     MEDIA.stop()
     try:
         db.flush()
@@ -2130,6 +2201,7 @@ for _k, _info in list(db.apps.items()):
 R.stamp = scan_stamp()
 app.every(1, tick)
 app.every(0.25, fast_tick)
+app.every(0.04, reask_tick)
 app.every(2, reload_check)
 
 if __name__ == "__main__":

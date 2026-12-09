@@ -209,6 +209,11 @@ don't install it, or keep the limit mode on Notify.
   (only while a browser is in front) and answers with just the host name
   and whether the window is private. Site icons come from Chromium's
   `Favicons` and Firefox's `favicons.sqlite`.
+- `events.py`: Windows tells Screen Time the moment another window comes to
+  the front, or a browser window's title changes (a tab switch or a page
+  loading), through `SetWinEventHook` on a thread of its own; title events
+  are only asked for browsers that were in front. Limits are checked right
+  then instead of at the next one-second tick.
 - `limit.ps1` + `popup.py`: the Time Limit window (WPF) with a quick spring
   scale-in, the Ignore sheet, the save countdown pill and the 5-minute toast;
   one PowerShell process per popup, answering one line. While limits are
@@ -248,6 +253,14 @@ MIT, see [LICENSE](LICENSE). `fenn.py` is Fenn's plugin helper (MIT, © The
 Nook contributors).
 
 ## Changelog
+
+**1.0.3**
+- Instant: Screen Time is now told by Windows the moment you switch apps or
+  browser tabs instead of checking every second. The popup shows about a
+  third of a second after a limited app or site comes up, and goes away
+  within a few hundredths of a second when you switch to another tab.
+- The popup follows its window within a frame (about 17 ms) when you move or
+  resize it, and hides the moment the window is minimized.
 
 **1.0.2**
 - Popups show much faster: about a second after a limited site or app comes
