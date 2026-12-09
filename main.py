@@ -41,7 +41,7 @@ RETENTION_CHOICES = [90, 365, 0]
 NICE = [15, 30, 60, 120, 180, 240, 360, 480, 600, 720, 960, 1440]
 GRID_STEP = {15: 5, 30: 15, 60: 30, 120: 60, 180: 60, 240: 120, 360: 120,
              480: 240, 600: 300, 720: 360, 960: 480, 1440: 720}
-COLORS = [("fenn", None), ("blue", "#0A84FF"), ("purple", "#BF5AF2"), ("pink", "#FF375F"),
+COLORS = [("fenn", None), ("grey", "#80828E"), ("blue", "#0A84FF"), ("purple", "#BF5AF2"), ("pink", "#FF375F"),
           ("orange", "#FF9F0A"), ("green", "#30D158"), ("teal", "#64D2FF"), ("yellow", "#FFD60A")]
 SHOWN = 60
 VIEWS = ("overview", "apps", "limits", "settings")
@@ -57,8 +57,8 @@ class Runtime(object):
 
 
 R = Runtime()
-R.page_w = 640
-R.page_h = 430
+R.page_w = 608  # what Fenn reports for page_size [640, 480]
+R.page_h = 360
 R.tile_w = 104
 R.tile_h = 36
 R.tile_size = "wide"
@@ -263,7 +263,7 @@ def sample():
     fg = winapi.foreground()
     locked = winapi.is_locked(fg)
     idle = winapi.idle_seconds()
-    ignored = set(S["ignored"])
+    ignored = set(S["ignored"]) | store.DEFAULT_IGNORED
     active = False
     key = None
     if locked:
@@ -281,7 +281,7 @@ def sample():
     else:
         R.grace = 0.0
         key = fg.key
-        if key == winapi.SHELL_KEY or key in ignored:
+        if key.startswith("~") or key in ignored:
             R.state = "ignored"
         elif idle < S["idle_min"] * 60 or (S["fullscreen_active"] and fg.fullscreen):
             active = True
@@ -380,7 +380,7 @@ def controls(label):
         fenn.button("prev", icon="caret-left", tooltip="Previous"),
         fenn.button("next", icon="caret-right", tooltip="Next"),
         T(label, "body", None, True),
-    ], gap=8, align="center")
+    ], gap=8)
 
 
 def build_hero(w, dates, agg):
@@ -726,7 +726,7 @@ def view_overview(w):
     rows = []
     for key, sec in apps[:5]:
         rows.append(app_row(w, key, sec, maxv))
-    kids.append(fenn.column(rows, gap=6, align="start"))
+    kids.append(fenn.column(rows, gap=6))
     return kids
 
 
@@ -744,7 +744,7 @@ def view_apps(w):
     rows = []
     for key, sec in apps[:SHOWN]:
         rows.append(app_row(w, key, sec, maxv))
-    kids.append(fenn.column(rows, gap=6, align="start"))
+    kids.append(fenn.column(rows, gap=6))
     if len(apps) > SHOWN:
         kids.append(label_text("and %d more" % (len(apps) - SHOWN)))
     return kids
@@ -759,7 +759,7 @@ def view_app(w):
     name = db.name_of(key)
     cat = db.cat_of(key)
     col = store.CAT_COLOR.get(cat, "#8E8E93")
-    kids = [fenn.row([fenn.button("back", label="Apps", icon="caret-left")], gap=8, align="center")]
+    kids = [fenn.button("back", label="Apps", icon="caret-left")]
     tw_ = w - 2 * 12 - 44 - 12 - 4
     hc = d.Canvas(tw_, 44)
     hc.label(0, 12, d.fit(name, 16, tw_, True), size=16, color="text", bold=True)
@@ -867,7 +867,7 @@ def view_limits(w):
         lines = []
         for text in R.alerts[-3:]:
             lines.append(fenn.row([fenn.icon("warning", size=16, color="orange"),
-                                   T(d.fit(text, 12, w - 80), "small")], gap=8, align="center"))
+                                   T(d.fit(text, 12, w - 80), "small")], gap=8))
         kids.append(fenn.card(lines, padding=12, gap=6))
     goal = S["goal_min"]
     total = db.day_total(R.cur_ds)
@@ -887,7 +887,7 @@ def view_limits(w):
         today_apps = db.day(R.cur_ds)["apps"]
         keys = sorted(limits.keys(), key=lambda k: -today_apps.get(k, 0.0))
         rows = [reg(limit_row(w, k, today_apps.get(k, 0.0), limits[k]), "lim-" + k) for k in keys]
-        kids.append(fenn.column(rows, gap=6, align="start"))
+        kids.append(fenn.column(rows, gap=6))
     else:
         kids.append(T("Open an app in Apps and set a daily limit.", "small", "dim"))
     kids.append(T("Limits notify; they don't block apps.", "small", "dim"))
@@ -924,7 +924,7 @@ def view_settings(w):
             if key in db.apps:
                 shown = "%s (%s)" % (db.name_of(key), key)
             kids.append(fenn.row([fenn.button("unignore:" + key, icon="x", tooltip="Count this app again"),
-                                  T(d.fit(shown, 12, w - 70), "small")], gap=8, align="center"))
+                                  T(d.fit(shown, 12, w - 70), "small")], gap=8))
     else:
         kids.append(T("No apps are ignored.", "small", "dim"))
     kids.append(text_block("Ignore an app from its page in Apps. The lock screen, Start, search and "
@@ -969,7 +969,7 @@ def page_view():
                      NAV_BOTTOM, app.dark)
     side_node = reg(side, "sidebar")
     kids = build_content(w)
-    col = fenn.column(kids, gap=10, align="start", scroll=True, id=R.view)
+    col = fenn.column(kids, gap=10, scroll=True, id=R.view)
     return fenn.row([side_node, col], gap=GAP, align="start")
 
 
@@ -1376,6 +1376,7 @@ def rekey_shared():
 
 try:
     rekey_shared()
+    db.purge(store.DEFAULT_IGNORED | set([winapi.HIDDEN_KEY, winapi.SHELL_KEY]))
 except Exception:
     log_err("rekey")
 db.day(R.cur_ds)

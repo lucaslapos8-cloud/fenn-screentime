@@ -23,10 +23,19 @@ CATEGORIES = [
 CAT_NAMES = [c[0] for c in CATEGORIES]
 CAT_COLOR = dict(CATEGORIES)
 
+# System parts, overlays and helpers: never counted, never listed. (The
+# user's own ignore list is settings["ignored"]; these are always added.)
 DEFAULT_IGNORED = {
-    "lockapp.exe", "logonui.exe", "searchhost.exe", "searchapp.exe",
+    "lockapp.exe", "logonui.exe", "searchhost.exe", "searchapp.exe", "searchui.exe",
     "startmenuexperiencehost.exe", "shellexperiencehost.exe", "textinputhost.exe",
-    "dwm.exe", "fenn.exe", "python.exe", "pythonw.exe",
+    "dwm.exe", "fenn.exe", "python.exe", "pythonw.exe", "applicationframehost.exe",
+    "consent.exe", "credentialuihost.exe", "openwith.exe", "pickerhost.exe", "rundll32.exe",
+    "sihost.exe", "taskhostw.exe", "ctfmon.exe",
+    "screenclippinghost.exe", "snippingtool.exe",
+    "nvidia overlay.exe", "nvidia share.exe", "nvcontainer.exe", "nvsphelper64.exe",
+    "gamebar.exe", "gamebarftserver.exe", "gamebarpresencewriter.exe", "xboxgamebarwidgets.exe",
+    "powertoys.quickaccess.exe", "powertoys.peek.ui.exe", "powertoys.powerlauncher.exe",
+    "overwolf.exe", "msedgewebview2.exe",
 }
 
 DEFAULT_CATS = {}
@@ -255,7 +264,7 @@ def default_settings():
         "alerts": True,
         "retention_days": 365,
         "limits": {},
-        "ignored": sorted(DEFAULT_IGNORED),
+        "ignored": [],  # the user's own; DEFAULT_IGNORED is always added
         "ignored_user_edited": False,
     }
 
@@ -287,9 +296,7 @@ def merge_settings(raw):
                 s["limits"][str(k)] = v
     ign = raw.get("ignored")
     if isinstance(ign, list):
-        s["ignored"] = sorted(set(str(x).lower() for x in ign))
-    if not s["ignored_user_edited"]:
-        s["ignored"] = sorted(set(s["ignored"]) | DEFAULT_IGNORED)
+        s["ignored"] = sorted(set(str(x).lower() for x in ign) - DEFAULT_IGNORED)
     return s
 
 
@@ -319,7 +326,7 @@ class Store(object):
                     continue
                 cat = v.get("cat")
                 self.apps[str(k)] = {
-                    "name": str(v.get("name") or ""),
+                    "name": str(v.get("name") or "").split("\x00")[0].strip(),
                     "path": str(v.get("path") or ""),
                     "cat": cat if cat in CAT_COLOR else DEFAULT_CATS.get(str(k), "Other"),
                     "first": _num(v.get("first"), 0.0),
@@ -388,6 +395,35 @@ class Store(object):
     def day_total(self, ds):
         day = self.days.get(ds)
         return day["total"] if day else 0.0
+
+    def purge(self, keys):
+        """Removes these apps from every stored day and from apps.json (used
+        for system apps that older versions counted). Returns True if any."""
+        found = False
+        for ds, day in self.days.items():
+            for k in [k for k in day["apps"] if k in keys]:
+                sec = day["apps"].pop(k)
+                day["total"] = max(0.0, day["total"] - sec)
+                left = sec
+                for i in range(24):
+                    v = day["happs"][i].pop(k, 0.0)
+                    if v:
+                        day["hours"][i] = max(0.0, day["hours"][i] - v)
+                        left -= v
+                while left > 0.5 and max(day["hours"]) > 0:  # old days without per-hour apps
+                    i = day["hours"].index(max(day["hours"]))
+                    cut = min(left, day["hours"][i])
+                    day["hours"][i] -= cut
+                    left -= cut
+                self.dirty.add(ds)
+                found = True
+        for k in [k for k in self.apps if k in keys]:
+            self.apps.pop(k)
+            found = True
+        if found:
+            self.save_apps()
+            self.flush()
+        return found
 
     def prune(self):
         """Delete day files older than the retention setting (0 = keep forever)."""

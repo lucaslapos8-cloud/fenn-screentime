@@ -270,18 +270,19 @@ def pill_button(w, label, icon, color, action, dark, h=34):
 
 
 def swatches(w, colors, selected, accent, dark):
-    """Row of colour circles. colors: [(name, hex or None)]; None = Fenn's own accent. Regions "color:<name>"."""
-    cv = Canvas(w, 36)
-    x = 14
+    """Row of colour circles. colors: [(name, hex or None)]; None = Fenn's own accent. Regions "color:<name>".
+    The selection ring sits fully inside the canvas (ring radius + stroke < first centre)."""
+    cv = Canvas(w, 40)
+    x = 18
     for name, hx in colors:
-        col = hx or accent
-        cv.circle(x, 18, 10, fill=col)
-        if name == selected:
-            cv.circle(x, 18, 14, stroke="text", width=2)
-        cv.region(x - 15, 0, x + 15, 36, "color:" + name)
-        x += 32
-        if x > w - 14:
+        if x > w - 18:
             break
+        col = hx or accent
+        if name == selected:
+            cv.circle(x, 20, 14.5, stroke="text", width=2)
+        cv.circle(x, 20, 11, fill=col)
+        cv.region(x - 16, 0, x + 16, 40, "color:" + name)
+        x += 34
     return cv
 
 

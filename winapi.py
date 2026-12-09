@@ -16,6 +16,7 @@ import time
 from ctypes import wintypes
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+dwm = ctypes.WinDLL("dwmapi", use_last_error=True)
 u32 = ctypes.WinDLL("user32", use_last_error=True)
 ver = ctypes.WinDLL("version", use_last_error=True)
 
@@ -24,6 +25,13 @@ DESKTOP_SWITCHDESKTOP = 0x0100
 MONITOR_DEFAULTTONEAREST = 2
 
 SHELL_KEY = "~shell"
+HIDDEN_KEY = "~hidden"  # overlays, tool windows, invisible or cloaked windows: nobody is "using" them
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
+WS_EX_NOACTIVATE = 0x08000000
+WS_EX_TRANSPARENT = 0x00000020
+DWMWA_CLOAKED = 14
 SHELL_CLASSES = ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd")
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -58,6 +66,9 @@ _sig(u32.GetLastInputInfo, [ctypes.POINTER(LASTINPUTINFO)], wintypes.BOOL)
 _sig(u32.OpenInputDesktop, [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE)
 _sig(u32.CloseDesktop, [wintypes.HANDLE], wintypes.BOOL)
 _sig(u32.EnumChildWindows, [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM], wintypes.BOOL)
+_sig(u32.IsWindowVisible, [wintypes.HWND], wintypes.BOOL)
+_sig(u32.GetWindowLongPtrW, [wintypes.HWND, ctypes.c_int], ctypes.c_ssize_t)
+_sig(dwm.DwmGetWindowAttribute, [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD], ctypes.c_long)
 
 # kernel32
 _sig(k32.OpenProcess, [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE)
@@ -213,7 +224,7 @@ def _file_description(path):
         return None
     if not lp.value or not n.value:
         return None
-    text = ctypes.wstring_at(lp.value, n.value).rstrip("\0").strip()
+    text = ctypes.wstring_at(lp.value, n.value).split("\0")[0].strip()
     return text or None
 
 
@@ -273,6 +284,30 @@ def friendly_name(path, key):
 
 # ------------------------------------------------------------------- state
 
+def is_app_window(hwnd):
+    """False for windows a person isn't looking at or working in: invisible or
+    cloaked windows, click-through overlays (NVIDIA, Game Bar), tool windows,
+    windows that never take focus and tiny ones."""
+    try:
+        if not u32.IsWindowVisible(hwnd):
+            return False
+        cloaked = wintypes.DWORD(0)
+        if dwm.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0 \
+                and cloaked.value:
+            return False
+        ex = u32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+        if ex & (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT):
+            return False
+        if ex & WS_EX_TOOLWINDOW and not ex & WS_EX_APPWINDOW:
+            return False
+        r = wintypes.RECT()
+        if u32.GetWindowRect(hwnd, ctypes.byref(r)) and (r.right - r.left < 120 or r.bottom - r.top < 80):
+            return False
+    except Exception:
+        return True
+    return True
+
+
 def foreground():
     """Foreground window as an Fg, or None when there is none (transient)."""
     hwnd = u32.GetForegroundWindow()
@@ -280,6 +315,8 @@ def foreground():
         return None
     if _class_name(hwnd) in SHELL_CLASSES:
         return Fg(hwnd, 0, SHELL_KEY, "", "Desktop", False)
+    if not is_app_window(hwnd):
+        return Fg(hwnd, 0, HIDDEN_KEY, "", "Background window", False)
     pid = wintypes.DWORD(0)
     u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     if not pid.value:
@@ -359,6 +396,8 @@ if __name__ == "__main__":
             else:
                 shown = "%s / %s" % (f.key, f.name)
                 full = f.fullscreen
+            if f is not None and f.key.startswith("~"):
+                shown += " (not counted)"
             print("fg=%s idle=%.1fs locked=%s fullscreen=%s" % (shown, idle_seconds(), is_locked(f), full))
             time.sleep(1)
     except KeyboardInterrupt:
