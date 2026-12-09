@@ -127,8 +127,8 @@ Downloads) · **Delete all data** (click twice).
 - Over some exclusive-fullscreen games the popup may only show after Alt+Tab.
 - Apps that hide in the tray when their window closes (Discord, Steam) stay
   in the tray in Ask mode; Strict ends them.
-- Website limits close the tab when its window is in front again after the
-  popup; if you switch away first, the popup comes back next time.
+- A website's popup covers only the page, so you can switch tabs; it closes
+  the tab when you click OK (or Strict's time is up) while that site is showing.
 
 - Screen Time only counts while Fenn is running. Time before Fenn starts,
   or after it is closed, is not recorded.
@@ -244,6 +244,12 @@ MIT, see [LICENSE](LICENSE). `fenn.py` is Fenn's plugin helper (MIT, © The
 Nook contributors).
 
 ## Changelog
+
+**1.0.1**
+- Website limits cover only the page: the tabs and address bar stay usable.
+  Switch to another tab and the popup goes away; come back and it shows again.
+- The popup's blur reaches every edge of a maximized or fullscreen window, with
+  square corners where the window has none.
 
 **1.0.0**
 - First release: day, week and month graphs by category, app icons, app

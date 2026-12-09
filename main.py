@@ -492,7 +492,8 @@ def show_popup(kind, key, hwnd=0, seconds=None, preview=False):
         R.kills.pop(key, None)  # the popup decides now; nothing closes behind its back
     try:
         POPUP.show(kind, name, accent(), app.dark, hwnd, LIMIT_SECONDS.get(kind, 15) if seconds is None else seconds,
-                   {"key": key, "preview": preview, "hwnd": int(hwnd or 0)})
+                   {"key": key, "preview": preview, "hwnd": int(hwnd or 0)},
+                   page=bool(key and key.startswith("web:")))
     except Exception:
         log_err("popup")
 
@@ -531,6 +532,25 @@ def check_limit(day, key, fg, site=None):
     else:
         kind = "save" if S["strict_save"] else "strict"
     show_popup(kind, key, fg.hwnd if fg else 0)
+
+
+def watch_site_popup():
+    """A website's popup covers only the page, so the tabs stay usable: once
+    its browser window shows another site, the popup goes away. Back on the
+    limited site, it shows again."""
+    info = POPUP.info if POPUP.busy() else None
+    key = (info or {}).get("key") or ""
+    hwnd = (info or {}).get("hwnd")
+    if not key.startswith("web:") or not hwnd or info.get("preview"):
+        return
+    got = HELPER.latest(hwnd, max_age=3.0)
+    if not got:
+        return
+    site, private = got
+    if not private and site and "web:" + (db.web_app_of(site) or site) == key:
+        return
+    info["switched"] = True
+    POPUP.close()
 
 
 def close_tab_later(key, hwnd):
@@ -625,6 +645,8 @@ def on_limit_answer(msg):
             else:
                 close_app(key, True)
             R.cooldown[key] = now + 3
+        elif info.get("switched"):  # another tab: ask again as soon as the site is back
+            R.cooldown.pop(key, None)
         else:  # closed without an answer
             R.cooldown[key] = now + 30
         db.mark(R.cur_ds)
@@ -1960,6 +1982,7 @@ def tick():
             R.notice = ""
         finish_kills()
         finish_tab_closes()
+        watch_site_popup()
         if now - R.last_flush >= 30.0:
             db.flush()
             R.last_flush = now

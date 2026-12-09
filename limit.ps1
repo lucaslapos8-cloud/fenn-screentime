@@ -16,6 +16,8 @@
 # photographed just before the popup shows, shrunk and blurred, and shown
 # only inside the card's rounded shape (clipped every frame, so it follows
 # the spring animation). -Render <png> draws a phase to a file (for checks).
+# -Page (website limits): cover only the page in the browser window, so its
+# tabs and address bar stay usable.
 param(
     [string]$Kind = "ask",
     [string]$App = "this app",
@@ -24,7 +26,8 @@ param(
     [long]$Hwnd = 0,
     [int]$Seconds = 15,
     [string]$Render = "",
-    [string]$Phase = ""
+    [string]$Phase = "",
+    [switch]$Page
 )
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -45,6 +48,25 @@ Add-Type -Namespace ST -Name Win -MemberDefinition @"
 [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
 [DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr h, uint affinity);
+[DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
+public delegate bool EnumProc(IntPtr h, IntPtr l);
+[DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr p, EnumProc cb, IntPtr l);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
+// Chromium browsers: the visible page of the active tab is a child window
+public static RECT PageRect(IntPtr top) {
+    RECT best = new RECT(); long area = 0;
+    EnumChildWindows(top, delegate(IntPtr h, IntPtr l) {
+        System.Text.StringBuilder sb = new System.Text.StringBuilder(64);
+        GetClassName(h, sb, 64);
+        RECT r;
+        if (sb.ToString() == "Chrome_RenderWidgetHostHWND" && IsWindowVisible(h) && GetWindowRect(h, out r)) {
+            long a = (long)(r.R - r.L) * (r.B - r.T);
+            if (a > area) { area = a; best = r; }
+        }
+        return true;
+    }, IntPtr.Zero);
+    return best;
+}
 "@
 # Measure and draw in real pixels (the screen may be scaled to 125%...): this
 # must happen before WPF or Windows Forms look at the screen.
@@ -78,7 +100,48 @@ function Get-Target {
         if (-not [ST.Win]::GetWindowRect($hw, [ref]$r)) { return $null }
     }
     if ($r.R - $r.L -lt 200 -or $r.B - $r.T -lt 160) { return $null }
-    return New-Object System.Drawing.Rectangle($r.L, $r.T, ($r.R - $r.L), ($r.B - $r.T))
+    $frame = New-Object System.Drawing.Rectangle($r.L, $r.T, ($r.R - $r.L), ($r.B - $r.T))
+    # square corners when the window has none (maximized, fullscreen)
+    $mon = [System.Windows.Forms.Screen]::FromRectangle($frame).Bounds
+    $script:square = [ST.Win]::IsZoomed($hw) -or ($frame.Width -ge $mon.Width -and $frame.Height -ge $mon.Height)
+    $script:paged = $false
+    if ($Page) {
+        $pg = Get-PageRect $hw $frame
+        if ($pg) { $script:paged = $true; return $pg }
+    }
+    return $frame
+}
+# The page area of a browser window: Chromium's page child window, otherwise
+# (Firefox) the web document as UI Automation sees it, cached per window size.
+$script:uiaKey = ""; $script:uiaInset = $null
+function Get-PageRect([IntPtr]$hw, $frame) {
+    $c = [ST.Win]::PageRect($hw)
+    if ($c.R - $c.L -lt 200 -or $c.B - $c.T -lt 120) {
+        $key = "$($frame.Width)x$($frame.Height)"
+        if ($script:uiaKey -ne $key) {
+            $script:uiaKey = $key; $script:uiaInset = $null
+            try {
+                Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+                $root = [System.Windows.Automation.AutomationElement]::FromHandle($hw)
+                $cond = New-Object System.Windows.Automation.PropertyCondition(
+                    [System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Document)
+                $doc = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+                if ($doc) {
+                    $b = $doc.Current.BoundingRectangle
+                    $script:uiaInset = @(([int]$b.Left - $frame.X), ([int]$b.Top - $frame.Y),
+                        ($frame.Right - [int]$b.Right), ($frame.Bottom - [int]$b.Bottom))
+                }
+            } catch { }
+        }
+        if (-not $script:uiaInset) { return $null }
+        $i = $script:uiaInset
+        $c.L = $frame.X + $i[0]; $c.T = $frame.Y + $i[1]; $c.R = $frame.Right - $i[2]; $c.B = $frame.Bottom - $i[3]
+    }
+    # only a believable page: inside the window, under its toolbar, most of it
+    $c.L = [math]::Max($c.L, $frame.X); $c.R = [math]::Min($c.R, $frame.Right); $c.B = [math]::Min($c.B, $frame.Bottom)
+    if ($c.T -lt $frame.Y + 24 -or $c.T -gt $frame.Y + $frame.Height / 2) { return $null }
+    if ($c.R - $c.L -lt $frame.Width / 2 -or $c.B - $c.T -lt 120) { return $null }
+    return New-Object System.Drawing.Rectangle($c.L, $c.T, ($c.R - $c.L), ($c.B - $c.T))
 }
 $tgt = Get-Target
 $preview = -not $tgt
@@ -91,10 +154,22 @@ if ($preview) {
 # ---- the backdrop: a small, blurred photo of what's under the popup
 function Get-Backdrop([int]$div = 8, [int]$pad = 0) {
     try {
-        $bmp = New-Object System.Drawing.Bitmap(($tgt.Width + 2 * $pad), ($tgt.Height + 2 * $pad))
-        $g = [System.Drawing.Graphics]::FromImage($bmp)
-        $g.CopyFromScreen(($tgt.X - $pad), ($tgt.Y - $pad), 0, 0, $bmp.Size)
+        $want = New-Object System.Drawing.Rectangle(($tgt.X - $pad), ($tgt.Y - $pad), ($tgt.Width + 2 * $pad), ($tgt.Height + 2 * $pad))
+        $got = [System.Drawing.Rectangle]::Intersect($want, [System.Windows.Forms.SystemInformation]::VirtualScreen)
+        if ($got.Width -le 0 -or $got.Height -le 0) { return $null }
+        $cap = New-Object System.Drawing.Bitmap($got.Width, $got.Height)
+        $g = [System.Drawing.Graphics]::FromImage($cap)
+        $g.CopyFromScreen($got.X, $got.Y, 0, 0, $cap.Size)
         $g.Dispose()
+        # a maximized or fullscreen window's margin is off the screen: fill it
+        # with the picture stretched, then put the real pixels on top
+        $bmp = New-Object System.Drawing.Bitmap($want.Width, $want.Height)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        if ($got.Width -ne $want.Width -or $got.Height -ne $want.Height) {
+            $g.DrawImage($cap, (New-Object System.Drawing.Rectangle(0, 0, $want.Width, $want.Height)))
+        }
+        $g.DrawImage($cap, ($got.X - $want.X), ($got.Y - $want.Y), $got.Width, $got.Height)
+        $g.Dispose(); $cap.Dispose()
         # shrink (a cheap, strong blur) and lift the colours ~70% like macOS vibrancy
         $sw = [math]::Max(1, [int]($bmp.Width / $div)); $sh = [math]::Max(1, [int]($bmp.Height / $div))
         $small = New-Object System.Drawing.Bitmap($sw, $sh)
@@ -200,7 +275,7 @@ $xaml = @"
         <Image.Effect><BlurEffect Radius="34" KernelType="Gaussian"/></Image.Effect>
       </Image>
     </Grid>
-    <Rectangle x:Name="Dim" Fill="{VEIL}" RadiusX="9" RadiusY="9" Opacity="0"/>
+    <Rectangle x:Name="Dim" Fill="{VEIL}" Opacity="0"/>
     <Image x:Name="Backdrop" Stretch="Fill" Opacity="0" RenderOptions.BitmapScalingMode="Linear" IsHitTestVisible="False">
       <Image.Effect><BlurEffect Radius="24" KernelType="Gaussian"/></Image.Effect>
     </Image>
@@ -285,12 +360,25 @@ function Place {
     $pd = $PAD / $s
     $WinBlur.Margin = New-Object System.Windows.Thickness((-$pd), (-$pd), 0, 0)
     $WinBlur.Width = $a.Width + 2 * $pd; $WinBlur.Height = $a.Height + 2 * $pd
-    $BlurHost.Clip = New-Object System.Windows.Media.RectangleGeometry($a, 9, 9)
+    $shape = Get-Shape $a
+    $BlurHost.Clip = $shape; $Dim.Clip = $shape
     # a smaller window gets a smaller card (down to 78%), a big one keeps the full size
     $fit = [math]::Min(1.0, [math]::Min(($a.Width - 32) / 340.0, ($a.Height - 32) / 400.0))
     $fit = [math]::Max(0.78, $fit)
     $CardSize.ScaleX = $fit; $CardSize.ScaleY = $fit
     Center
+}
+function Get-Shape($a) {
+    $rad = $(if ($script:square) { 0.0 } else { 8.0 / $script:dip })
+    $g = New-Object System.Windows.Media.GeometryGroup
+    $g.FillRule = "Nonzero"   # the union of the shapes
+    $g.Children.Add((New-Object System.Windows.Media.RectangleGeometry($a, $rad, $rad)))
+    if ($script:paged -and $rad -gt 0) {   # the page's top corners are square (the toolbar is above)
+        $g.Children.Add((New-Object System.Windows.Media.RectangleGeometry(
+            (New-Object System.Windows.Rect($a.X, $a.Y, $a.Width, [math]::Max(0, $a.Height - $rad))))))
+    }
+    $g.Freeze()
+    return $g
 }
 function Center {
     $a = $script:area

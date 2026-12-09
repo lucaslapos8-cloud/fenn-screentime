@@ -28,12 +28,15 @@ class Popup(object):
             return False
         return True
 
-    def show(self, kind, app_name, accent, dark, hwnd=0, seconds=15, info=None):
-        """kind: ask | strict | save | again | toast. Toasts don't occupy the popup slot."""
+    def show(self, kind, app_name, accent, dark, hwnd=0, seconds=15, info=None, page=False):
+        """kind: ask | strict | save | again | toast. Toasts don't occupy the popup slot.
+        page: a website's limit, so only the page is covered (tabs stay usable)."""
         args = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-STA",
                 "-File", os.path.join(HERE, "limit.ps1"),
                 "-Kind", kind, "-App", app_name.replace('"', "'"), "-Accent", accent,
                 "-Theme", "dark" if dark else "light", "-Hwnd", str(int(hwnd or 0)), "-Seconds", str(int(seconds))]
+        if page:
+            args.append("-Page")
         proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 creationflags=0x08000000, cwd=HERE, text=True, encoding="utf-8", errors="replace")
         if kind != "toast":
