@@ -406,6 +406,92 @@ def parent_exe_key():
     return exe_key(path)
 
 
+# ------------------------------------------------------- closing an app
+
+PROCESS_TERMINATE = 0x0001
+WM_CLOSE = 0x0010
+_sig(k32.K32EnumProcesses, [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)],
+     wintypes.BOOL)
+_sig(k32.TerminateProcess, [wintypes.HANDLE, wintypes.UINT], wintypes.BOOL)
+_sig(k32.GetExitCodeProcess, [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL)
+_sig(u32.EnumWindows, [WNDENUMPROC, wintypes.LPARAM], wintypes.BOOL)
+_sig(u32.PostMessageW, [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM], wintypes.BOOL)
+
+
+def pids_of(exe):
+    """Process ids running this exact program (full path, any case)."""
+    want = (exe or "").lower()
+    if not want:
+        return []
+    arr = (wintypes.DWORD * 4096)()
+    got = wintypes.DWORD(0)
+    if not k32.K32EnumProcesses(arr, ctypes.sizeof(arr), ctypes.byref(got)):
+        return []
+    out = []
+    for i in range(got.value // ctypes.sizeof(wintypes.DWORD)):
+        pid = arr[i]
+        if pid and pid != os.getpid():
+            _pid_cache.pop(pid, None)  # fresh look: pids get reused
+            path = exe_path(pid)
+            if path and path.lower() == want:
+                out.append(pid)
+    return out
+
+
+def close_windows(pids):
+    """Asks every visible top-level window of these processes to close, like
+    clicking its X (the app can still ask to save). Returns how many."""
+    pids = set(pids)
+    hwnds = []
+
+    def cb(hwnd, lparam):
+        pid = wintypes.DWORD()
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value in pids and u32.IsWindowVisible(hwnd):
+            hwnds.append(hwnd)
+        return True
+
+    proc = WNDENUMPROC(cb)
+    u32.EnumWindows(proc, 0)
+    for h in hwnds:
+        u32.PostMessageW(h, WM_CLOSE, 0, 0)
+    return len(hwnds)
+
+
+def alive(pids):
+    out = []
+    for pid in pids:
+        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not h:
+            continue
+        try:
+            code = wintypes.DWORD(0)
+            if k32.GetExitCodeProcess(h, ctypes.byref(code)) and code.value == 259:  # STILL_ACTIVE
+                out.append(pid)
+        finally:
+            k32.CloseHandle(h)
+    return out
+
+
+def kill(pids):
+    """Force-closes the processes. Returns (killed, refused) - apps running as
+    administrator refuse."""
+    killed = refused = 0
+    for pid in pids:
+        h = k32.OpenProcess(PROCESS_TERMINATE, False, pid)
+        if not h:
+            refused += 1
+            continue
+        try:
+            if k32.TerminateProcess(h, 1):
+                killed += 1
+            else:
+                refused += 1
+        finally:
+            k32.CloseHandle(h)
+    return killed, refused
+
+
 if __name__ == "__main__":
     # Quick detection check: run `python winapi.py`, switch windows, stop with Ctrl+C.
     try:

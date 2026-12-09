@@ -42,7 +42,7 @@ function Get-Site([string]$value) {
     $h = $h -replace ':\d+$', ''
     $h = $h -replace '^(www\d?|m|mobile)\.', ''
     if ($h -match '^(localhost|\d{1,3}(\.\d{1,3}){3})$') { return $h }
-    if ($h -notmatch '^[a-z0-9 -￿-]+(\.[a-z0-9 -￿-]+)+$') { return "" }
+    if ($h -notmatch '^[a-z0-9\u00a0-\uffff-]+(\.[a-z0-9\u00a0-\uffff-]+)+$') { return "" }
     return $h
 }
 

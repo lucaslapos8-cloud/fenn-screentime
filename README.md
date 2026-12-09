@@ -38,9 +38,23 @@ your most used apps with their own icons, a daily goal and per-app limits.
   "Other pages" for new tabs and settings. A browser's page lists every site
   for the period. Private and incognito windows count as one **Private
   browsing** row with no sites, which you can hide.
-- **Limits:** a daily goal (1 to 8 hours) and per-app limits, with progress
-  bars. Reaching one shows a warning badge on Fenn's island and opens this
-  page once. Limits notify; they never block apps.
+- **Limits:** a daily goal (1 to 8 hours) and per-app daily limits (15 min
+  to 4 h) with progress bars. A limit stays until you turn it off, or for
+  today, 7 or 30 days. Five minutes before a limit, a small "5 minutes
+  left" pill appears at the top of the screen. At the limit, one of three
+  modes (Limits page):
+  - **Notify:** a warning badge on Fenn's island and the Limits page opens.
+  - **Ask:** a "Time Limit" window like on iPhone. **OK** closes the app the
+    normal way (it can still ask you to save); **Ignore Limit** offers *One
+    More Minute*, *Remind Me in 15 Minutes* and *Ignore Limit for Today*.
+  - **Strict:** the app closes and stays closed until midnight; opening it
+    again closes it again. With **Give me time to save first** (on by
+    default) you get 30 seconds with a small countdown at the top of the
+    screen, then "Did you save your work?" with *Yes, close it* or, once,
+    *15 more seconds*. Anything still running 5 seconds after the normal
+    close is force-closed. Strict asks for confirmation before it turns on.
+  - **Preview the window** on the Limits page shows the popup without
+    closing anything.
 
 ## What counts as screen time
 
@@ -79,6 +93,14 @@ Downloads) · **Delete all data** (click twice).
 
 ## Known limits
 
+- Apps running as administrator can't be closed by Screen Time (Windows
+  doesn't allow it); they get the popup only.
+- System apps, shells (Terminal, PowerShell, Command Prompt), File Explorer
+  and Fenn can't get a limit, so you can't lock yourself out of Windows.
+- Over some exclusive-fullscreen games the popup may only show after Alt+Tab.
+- Apps that hide in the tray when their window closes (Discord, Steam) stay
+  in the tray in Ask mode; Strict ends them.
+
 - Screen Time only counts while Fenn is running. Time before Fenn starts,
   or after it is closed, is not recorded.
 - A video in a window (not fullscreen) with no keyboard or mouse input stops
@@ -109,6 +131,18 @@ Downloads) · **Delete all data** (click twice).
   app), one `day-YYYY-MM-DD.json` per day (with time per site), `icons\`
   (app and site icons) and `tmp\` (copies of browsers' icon caches).
 
+## Disclaimer
+
+**Ask and Strict close other programs, and Strict can force-close them.
+Unsaved work, documents, game progress or other data in those programs can
+be lost.** Screen Time asks every app to close the normal way first, and
+Strict can give you time to save, but whether an app saves its data is up
+to that app. You turn these modes on and use them **at your own risk**.
+Screen Time is provided "as is", without warranty of any kind, and its
+author is not liable for any loss of data, work, time or any other damage
+arising from its use (see [LICENSE](LICENSE)). Notify mode never closes
+anything.
+
 ## How it works (for developers)
 
 - `winapi.py` (ctypes): the foreground window's process and program,
@@ -123,6 +157,11 @@ Downloads) · **Delete all data** (click twice).
   (only while a browser is in front) and answers with just the host name
   and whether the window is private. Site icons come from Chromium's
   `Favicons` and Firefox's `favicons.sqlite`.
+- `limit.ps1` + `popup.py`: the Time Limit window (WPF) with a quick spring
+  scale-in, the Ignore sheet, the save countdown pill and the 5-minute toast;
+  one short-lived PowerShell process per popup, answering one line.
+  `winapi.py` closes apps by posting WM_CLOSE to their windows and, in
+  Strict, ending the processes left after 5 seconds.
 - `store.py`: day files, categories, periods and aggregation, CSV export.
 - `main.py`: sampling once a second, alerts, the tile and every page.
   Charts are drawn on Fenn canvases that remember their clickable areas
@@ -153,5 +192,7 @@ Nook contributors).
   details, daily goal and app limits, CSV export.
 - Websites in browsers with site icons, private browsing as its own row.
 - Hide apps from the lists while still counting them.
+- App limits that last until you turn them off, or for today, 7 or 30 days;
+  Notify, Ask and Strict modes with the Time Limit window; a 5-minute warning.
 - Only windows that would be on the taskbar count: overlays and background
   windows never do.

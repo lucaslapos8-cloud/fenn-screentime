@@ -16,6 +16,7 @@ sys.path.insert(0, HERE)
 import fenn
 import draw as d
 import icons
+import popup
 import sites
 import store
 import winapi
@@ -30,6 +31,8 @@ app = fenn.Plugin()
 db = store.Store(app)
 ICONS = icons.Icons(app.data_dir)
 HELPER = sites.Helper()
+POPUP = popup.Popup(lambda kind, answer, info: app._inbox.put(
+    {"type": "limit_answer", "kind": kind, "answer": answer, "info": info}))
 SICONS = sites.SiteIcons(app.data_dir)
 FIRST_RUN = db.load()
 S = db.settings  # mutated in place, never reassigned
@@ -94,6 +97,9 @@ R.last_site = None
 R.last_site_hwnd = None
 R.cur_site = None
 R.expanded = set()   # browsers whose websites are open in the lists
+R.cooldown = {}      # app key -> monotonic time before which no new popup opens for it
+R.kills = {}         # app key -> (monotonic time, pids) to force-close if still running
+R.strict_pending = False
 
 canvases = {}
 
@@ -207,6 +213,7 @@ def roll_date(now):
     db.flush()
     R.cur_ds = ds
     R.alerts = []
+    drop_expired_limits()
     db.prune()
     db.day(ds)
     if store.to_str(R.anchor) == old:
@@ -266,7 +273,7 @@ def credit(now, dt, stall, key, fg, site=None):
     if R.run > day["longest"]:
         day["longest"] = R.run
     db.mark(R.cur_ds)
-    check_alerts(day, key)
+    check_alerts(day, key, fg)
 
 
 def no_credit(dt, stall):
@@ -342,18 +349,155 @@ def clear_flag(flag):
         db.mark(R.cur_ds)
 
 
-def check_alerts(day, key):
-    fired = []
-    lim = S["limits"].get(key, 0)
-    if lim and day["apps"].get(key, 0.0) >= lim * 60 and key not in day["alerted"]:
-        day["alerted"].append(key)
-        fired.append("%s reached its limit of %s" % (db.name_of(key), store.fmt_dur(lim * 60)))
+# ------------------------------------------------------------------ limits
+
+WINDIR = os.environ.get("WINDIR", "C:\\Windows").lower()
+PROTECTED = store.DEFAULT_IGNORED | set(["explorer.exe", "fenn.exe", "python.exe", "pythonw.exe", "py.exe",
+                                         "powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe", "taskmgr.exe",
+                                         "windowsterminal.exe", "openconsole.exe", "systemsettings.exe"])
+LIMIT_SECONDS = {"strict": 15, "again": 10, "save": 30, "ask": 0}
+
+
+def protected(key):
+    """System apps, Fenn and the shells can only notify: closing them could lock you out of Windows."""
+    path = (db.apps.get(key, {}).get("path") or "").lower()
+    return key in PROTECTED or key.startswith("~") or path.startswith(WINDIR)
+
+
+def limit_of(key):
+    """Today's limit in minutes for an app, 0 when none (or it expired)."""
+    lim = S["limits"].get(key)
+    if not lim:
+        return 0
+    until = lim.get("until")
+    if until and until < R.cur_ds:
+        return 0
+    return int(lim.get("min") or 0)
+
+
+def drop_expired_limits():
+    gone = [k for k, v in S["limits"].items() if v.get("until") and v["until"] < R.cur_ds]
+    for k in gone:
+        S["limits"].pop(k, None)
+    if gone:
+        db.save_settings()
+
+
+def lstate(day, key):
+    return day["lstate"].setdefault(key, {"extra": 0.0, "ignored": False, "warned": False, "closed": False})
+
+
+def show_popup(kind, key, hwnd=0, seconds=None, preview=False):
+    name = db.name_of(key) if key else "Example app"
+    try:
+        POPUP.show(kind, name, accent(), app.dark, hwnd, LIMIT_SECONDS.get(kind, 15) if seconds is None else seconds,
+                   {"key": key, "preview": preview})
+    except Exception:
+        log_err("popup")
+
+
+def check_limit(day, key, fg):
+    """Called every counted second: the 5-minute warning, then what the
+    limit mode says (a badge, the Ask window, or Strict closing the app)."""
+    lim = limit_of(key)
+    if not lim:
+        return
+    st = lstate(day, key)
+    if st["ignored"]:
+        return
+    used = day["apps"].get(key, 0.0)
+    eff = lim * 60 + st["extra"]
+    mode = "notify" if protected(key) else S["limit_mode"]
+    if not st["warned"] and lim >= 10 and eff - 300 <= used < eff:
+        st["warned"] = True
+        db.mark(R.cur_ds)
+        if S["alerts"]:
+            show_popup("toast", key, fg.hwnd if fg else 0, seconds=max(1, int(round((eff - used) / 60.0))))
+    if used < eff:
+        return
+    if mode == "notify":
+        if key not in day["alerted"]:
+            day["alerted"].append(key)
+            db.mark(R.cur_ds)
+            fire_alert("%s reached its limit of %s" % (db.name_of(key), store.fmt_dur(lim * 60)))
+        return
+    if POPUP.busy() or time.monotonic() < R.cooldown.get(key, 0.0):
+        return
+    if mode == "ask":
+        kind = "ask"
+    elif st["closed"]:
+        kind = "again"
+    else:
+        kind = "save" if S["strict_save"] else "strict"
+    show_popup(kind, key, fg.hwnd if fg else 0)
+
+
+def close_app(key, force):
+    """Closes every window of the app like clicking X; with force, whatever
+    still runs 5 seconds later is ended (Strict)."""
+    path = db.apps.get(key, {}).get("path")
+    if not path or protected(key):
+        return
+    pids = winapi.pids_of(path)
+    if not pids:
+        return
+    winapi.close_windows(pids)
+    if force:
+        R.kills[key] = (time.monotonic() + 5.0, pids)
+
+
+def finish_kills():
+    now = time.monotonic()
+    for key, (when, pids) in list(R.kills.items()):
+        if now < when:
+            continue
+        R.kills.pop(key, None)
+        left = winapi.alive(pids)
+        if left:
+            killed, refused = winapi.kill(left)
+            if refused:
+                app.log("%s could not be closed (it may run as administrator)" % db.name_of(key), "warn")
+
+
+@app.on_message("limit_answer")
+def on_limit_answer(msg):
+    try:
+        info = msg.get("info") or {}
+        kind, answer, key = msg.get("kind"), msg.get("answer"), info.get("key")
+        if kind == "toast" or info.get("preview") or not key:
+            return
+        day = db.day(R.cur_ds)
+        st = lstate(day, key)
+        used = day["apps"].get(key, 0.0)
+        base = limit_of(key) * 60
+        now = time.monotonic()
+        if answer == "ok":
+            close_app(key, False)
+            R.cooldown[key] = now + 20
+        elif answer == "ignore:more1":
+            st["extra"] = max(st["extra"], used + 60 - base)
+        elif answer == "ignore:remind15":
+            st["extra"] = max(st["extra"], used + 900 - base)
+        elif answer == "ignore:today":
+            st["ignored"] = True
+        elif answer == "close":
+            st["closed"] = True
+            close_app(key, True)
+            R.cooldown[key] = now + 3
+        else:  # closed without an answer
+            R.cooldown[key] = now + 30
+        db.mark(R.cur_ds)
+    except Exception:
+        log_err("limit")
+    draw(True)
+
+
+def check_alerts(day, key, fg=None):
     goal = S["goal_min"]
     if goal and day["total"] >= goal * 60 and store.GOAL_FLAG not in day["alerted"]:
         day["alerted"].append(store.GOAL_FLAG)
-        fired.append("Daily goal of %s reached" % store.fmt_dur(goal * 60))
-    for text in fired:
-        fire_alert(text)
+        fire_alert("Daily goal of %s reached" % store.fmt_dur(goal * 60))
+    check_limit(day, key, fg)
 
 
 def fire_alert(text):
@@ -942,9 +1086,17 @@ def view_app(w):
     kids.append(label_text("Category"))
     kids.append(reg(cat_pills(w, cat), "cats"))
     kids.append(label_text("Daily limit"))
-    cur_lim = S["limits"].get(key, 0)
-    kids.append(fenn.chips("limit", ["Off", "15 m", "30 m", "1 h", "2 h", "3 h", "4 h"],
-                           nearest_index(LIMIT_CHOICES, cur_lim)))
+    if protected(key):
+        kids.append(T("System apps, shells and Fenn can't get a limit: closing them could lock you out of "
+                      "Windows.", "small", "dim"))
+    else:
+        cur = S["limits"].get(key)
+        kids.append(fenn.chips("limit", ["Off", "15 m", "30 m", "1 h", "2 h", "3 h", "4 h"],
+                               nearest_index(LIMIT_CHOICES, cur["min"] if cur else 0)))
+        if cur:
+            kids.append(label_text("Keep this limit"))
+            kids.append(fenn.chips("limit_for", ["Until I turn it off", "Today", "7 days", "30 days"],
+                                   store.LIMIT_SPANS.index(cur.get("span", "always"))))
     kids.append(fenn.toggle("hide_app", key in set(S["hidden"]), "Hide from lists (still counts in totals)"))
     kids.append(fenn.toggle("ignore_app", key in set(S["ignored"]), "Don't count this app"))
     if info.get("path") and sites.browser_kind(info["path"]):
@@ -992,17 +1144,38 @@ def progress_color(p):
     return "red"
 
 
-def limit_row(w, key, used, limit_min):
+def limit_span_text(lim):
+    if not lim.get("until"):
+        return "every day"
+    if lim["until"] == R.cur_ds:
+        return "today only"
+    dt = store.to_date(lim["until"])
+    return "until %d %s" % (dt.day, store.MONTHS[dt.month - 1]) if dt else ""
+
+
+def limit_row(w, key, used, lim):
+    limit_min = int(lim.get("min") or 0)
     h = 52
     cv = d.Canvas(w, h)
     d.panel(cv, 0, 0, w, h, app.dark, radius=12)
-    p = used / (limit_min * 60.0) if limit_min > 0 else 0.0
+    st = db.day(R.cur_ds)["lstate"].get(key, {})
+    eff = limit_min * 60 + st.get("extra", 0.0)
+    p = used / eff if eff > 0 else 0.0
     col = {"green": d.GREEN, "orange": d.ORANGE, "red": d.RED}[progress_color(p)]
     right = w - 14
     ttxt = "%s / %s" % (store.fmt_dur(used), store.fmt_dur(limit_min * 60))
+    if st.get("ignored"):
+        ttxt += " \u00b7 ignored today"
+    elif st.get("extra"):
+        ttxt += " +%s" % store.fmt_dur(st["extra"])
     cv.label(right, 17, ttxt, size=12, color="dim", anchor="end")
-    cv.label(14, 17, d.fit(db.name_of(key), 13, right - 14 - d.tw(ttxt, 12) - 12, True),
-             size=13, color="text", bold=True)
+    name = db.name_of(key)
+    room = right - 14 - d.tw(ttxt, 12) - 12
+    nm = d.fit(name, 13, room, True)
+    cv.label(14, 17, nm, size=13, color="text", bold=True)
+    span = limit_span_text(lim)
+    if room - d.tw(nm, 13, True) - 8 > d.tw(span, 10.5):
+        cv.label(14 + d.tw(nm, 13, True) + 8, 18, span, size=10.5, color="faint")
     bw = w - 28
     cv.rect(14, 33, bw, 6, fill="#8E8E9330", radius=3)
     cv.rect(14, 33, max(4.0, bw * min(1.0, p)), 6, fill=col, radius=3)
@@ -1030,17 +1203,50 @@ def view_limits(w):
     else:
         inner.append(T("Set a daily goal to see your progress here.", "small", "dim"))
     kids.append(fenn.card(inner, padding=14, gap=10))
+    kids.append(mode_card(w))
     kids.append(section_title("App limits"))
     limits = S["limits"]
     if limits:
         today_apps = db.day(R.cur_ds)["apps"]
         keys = sorted(limits.keys(), key=lambda k: -today_apps.get(k, 0.0))
-        rows = [reg(limit_row(w, k, today_apps.get(k, 0.0), limits[k]), "lim-" + k) for k in keys]
+        rows = [reg(limit_row(w, k, today_apps.get(k, 0.0), limits[k]), "lim-" + k) for k in keys
+                if limit_of(k)]
         kids.append(fenn.column(rows, gap=6))
     else:
         kids.append(T("Open an app in Apps and set a daily limit.", "small", "dim"))
-    kids.append(T("Limits notify; they don't block apps.", "small", "dim"))
     return kids
+
+
+MODE_TEXT = {
+    "notify": "A badge on Fenn's island, and this page opens. Nothing is closed.",
+    "ask": "A Time Limit window: OK closes the app the normal way (it can still ask to save), or ignore the "
+           "limit for one minute, 15 minutes or the rest of the day.",
+    "strict": "The app closes and stays closed until midnight; opening it again closes it again. Anything "
+              "still running 5 seconds after the normal close is force-closed.",
+}
+DISCLAIMER = ("Ask and Strict close apps, and Strict can force-close them: unsaved work or data can be lost. "
+              "You use them at your own risk; the plugin comes with no warranty (see the README and LICENSE).")
+
+
+def mode_card(w):
+    mode = S["limit_mode"]
+    inner = [section_title("When an app reaches its limit"),
+             fenn.chips("lmode", ["Notify", "Ask", "Strict"], ["notify", "ask", "strict"].index(mode)),
+             text_block(MODE_TEXT[mode], w - 28)]
+    if mode == "strict":
+        inner.append(fenn.toggle("strict_save", S["strict_save"],
+                                 "Give me time to save first (30 s, then 15 s more once)"))
+    if R.strict_pending:
+        inner += [fenn.divider(),
+                  fenn.row([fenn.icon("warning", size=18, color="orange", fill=True),
+                            T("Turn on Strict?", "body", None, True)], gap=8),
+                  text_block(MODE_TEXT["strict"] + " " + DISCLAIMER, w - 28, "text"),
+                  fenn.row([fenn.button("strict_yes", label="Turn on Strict", icon="warning", primary=True),
+                            fenn.button("strict_no", label="Cancel")], gap=8)]
+    elif mode != "notify":
+        inner.append(text_block(DISCLAIMER, w - 28, "faint"))
+    inner.append(fenn.button("limit_preview", label="Preview the window", icon="eye"))
+    return fenn.card(inner, padding=14, gap=10)
 
 
 def view_settings(w):
@@ -1319,12 +1525,43 @@ def handle(eid, kind, value):
         db.set_category(R.app_key, store.CAT_NAMES[idx])
     elif eid == "limit" and isinstance(idx, int) and 0 <= idx < len(LIMIT_CHOICES) and R.app_key:
         minutes = LIMIT_CHOICES[idx]
-        if minutes:
-            S["limits"][R.app_key] = minutes
+        if minutes and not protected(R.app_key):
+            old = S["limits"].get(R.app_key) or {"span": "always", "until": None}
+            S["limits"][R.app_key] = {"min": minutes, "span": old.get("span", "always"),
+                                      "until": old.get("until")}
         else:
             S["limits"].pop(R.app_key, None)
         clear_flag(R.app_key)
+        st = db.day(R.cur_ds)["lstate"].pop(R.app_key, None)
+        db.mark(R.cur_ds)
         db.save_settings()
+    elif eid == "limit_for" and isinstance(idx, int) and 0 <= idx < len(store.LIMIT_SPANS) and R.app_key:
+        cur = S["limits"].get(R.app_key)
+        if cur:
+            span = store.LIMIT_SPANS[idx]
+            cur["span"], cur["until"] = span, store.limit_until(span)
+            db.save_settings()
+    elif eid == "lmode" and isinstance(idx, int) and 0 <= idx <= 2:
+        want = ["notify", "ask", "strict"][idx]
+        if want == "strict" and not S["strict_ok"]:
+            R.strict_pending = True
+        else:
+            S["limit_mode"] = want
+            R.strict_pending = False
+            db.save_settings()
+    elif eid == "strict_yes":
+        S["limit_mode"], S["strict_ok"] = "strict", True
+        R.strict_pending = False
+        db.save_settings()
+    elif eid == "strict_no":
+        R.strict_pending = False
+    elif eid == "strict_save":
+        S["strict_save"] = bool(value)
+        db.save_settings()
+    elif eid == "limit_preview":
+        mode = S["limit_mode"]
+        kind = "ask" if mode in ("notify", "ask") else ("save" if S["strict_save"] else "strict")
+        show_popup(kind, None, 0, preview=True)
     elif eid == "hide_app" and R.app_key:
         cur = set(S["hidden"])
         if value:
@@ -1462,6 +1699,7 @@ def on_page_close(msg):
 @app.on_message("shutdown")
 def on_shutdown(msg):
     HELPER.stop()
+    POPUP.close()
     try:
         db.flush()
         db.save_settings()
@@ -1483,6 +1721,7 @@ def tick():
             R.armed_until = 0.0
         if R.notice and now > R.notice_until:
             R.notice = ""
+        finish_kills()
         if now - R.last_flush >= 30.0:
             db.flush()
             R.last_flush = now
@@ -1573,6 +1812,7 @@ try:
     db.purge(store.DEFAULT_IGNORED | set([winapi.HIDDEN_KEY, winapi.SHELL_KEY]))
 except Exception:
     log_err("rekey")
+drop_expired_limits()
 db.day(R.cur_ds)
 for _k, _info in list(db.apps.items()):
     if _info.get("path"):

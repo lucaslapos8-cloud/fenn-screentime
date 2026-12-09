@@ -60,6 +60,17 @@ MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", 
 MONTHS_FULL = ["January", "February", "March", "April", "May", "June", "July", "August",
                "September", "October", "November", "December"]
 
+LIMIT_SPANS = ("always", "today", "7", "30")
+
+
+def limit_until(span):
+    """Last day (inclusive) a new limit with this span applies, or None for always."""
+    if span == "always":
+        return None
+    days = {"today": 0, "7": 6, "30": 29}[span]
+    return to_str(today() + datetime.timedelta(days=days))
+
+
 DAY_RE = re.compile(r"^day-(\d{4}-\d{2}-\d{2})\.json$")
 GOAL_FLAG = "__goal__"
 
@@ -215,7 +226,8 @@ def new_day(ds):
     return {"date": ds, "total": 0.0, "apps": {}, "hours": [0.0] * 24, "switches": 0,
             "first": None, "last": None, "longest": 0.0, "alerted": [],
             "happs": [{} for _ in range(24)],
-            "sites": {}}  # browser key -> {site: seconds}; sites are host names or "~private"
+            "sites": {},  # browser key -> {site: seconds}; sites are host names or "~private"
+            "lstate": {}}  # app key -> {"extra": s, "ignored", "warned", "closed"} for today's limit
 
 
 def clean_day(raw, ds):
@@ -253,6 +265,13 @@ def clean_day(raw, ds):
                 clean = dict((str(k), _num(v)) for k, v in per.items() if _num(v) > 0)
                 if clean:
                     day["sites"][str(b)] = clean
+    ls = raw.get("lstate")
+    if isinstance(ls, dict):
+        for k, v in ls.items():
+            if isinstance(v, dict):
+                day["lstate"][str(k)] = {"extra": max(0.0, _num(v.get("extra"))),
+                                         "ignored": bool(v.get("ignored")), "warned": bool(v.get("warned")),
+                                         "closed": bool(v.get("closed"))}
     al = raw.get("alerted")
     if isinstance(al, list):
         day["alerted"] = [str(x) for x in al]
@@ -275,6 +294,9 @@ def default_settings():
         "ignored": [],  # the user's own; DEFAULT_IGNORED is always added
         "hidden": [],   # counted in totals, left out of app lists
         "sites": True,  # websites in browsers (host names only)
+        "limit_mode": "notify",  # notify | ask | strict: what happens when an app reaches its limit
+        "strict_save": True,     # Strict: 30 s to save first, then once 15 s more
+        "strict_ok": False,      # the user confirmed Strict's warning once
         "show_private": True,  # private windows as their own row (else folded into "Other pages")
         "ignored_user_edited": False,
     }
@@ -285,7 +307,7 @@ def merge_settings(raw):
     if not isinstance(raw, dict):
         return s
     for k in ("fullscreen_active", "paused", "clock24", "island", "alerts", "ignored_user_edited",
-              "sites", "show_private"):
+              "sites", "show_private", "strict_save", "strict_ok"):
         if isinstance(raw.get(k), bool):
             s[k] = raw[k]
     if raw.get("idle_min") in (1, 2, 5, 10, 15, 30):
@@ -303,9 +325,16 @@ def merge_settings(raw):
     lim = raw.get("limits")
     if isinstance(lim, dict):
         for k, v in lim.items():
-            v = int(_num(v))
-            if v > 0:
-                s["limits"][str(k)] = v
+            if isinstance(v, dict):  # {"min": 60, "span": "always|today|7|30", "until": "YYYY-MM-DD" or None}
+                m = int(_num(v.get("min")))
+                until = v.get("until") if isinstance(v.get("until"), str) and to_date(v.get("until")) else None
+                span = v.get("span") if v.get("span") in LIMIT_SPANS else ("always" if until is None else "today")
+            else:  # 1.0 builds stored plain minutes
+                m, until, span = int(_num(v)), None, "always"
+            if m > 0:
+                s["limits"][str(k)] = {"min": m, "span": span, "until": until}
+    if raw.get("limit_mode") in ("notify", "ask", "strict"):
+        s["limit_mode"] = raw["limit_mode"]
     hid = raw.get("hidden")
     if isinstance(hid, list):
         s["hidden"] = sorted(set(str(x) for x in hid))
@@ -390,6 +419,7 @@ class Store(object):
             "happs": [dict((k, round(v, 1)) for k, v in h.items() if v >= 0.05) for h in day["happs"]],
             "sites": dict((b, dict((k, round(v, 1)) for k, v in per.items() if v >= 0.05))
                           for b, per in day["sites"].items()),
+            "lstate": day["lstate"],
         }
         self.app.save("day-" + ds, out)
 
