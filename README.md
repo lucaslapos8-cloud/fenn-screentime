@@ -162,15 +162,38 @@ Downloads) · **Delete all data** (click twice).
 
 ## Disclaimer
 
-**Ask and Strict close other programs, and Strict can force-close them.
-Unsaved work, documents, game progress or other data in those programs can
-be lost.** Screen Time asks every app to close the normal way first, and
-Strict can give you time to save, but whether an app saves its data is up
-to that app. You turn these modes on and use them **at your own risk**.
-Screen Time is provided "as is", without warranty of any kind, and its
-author is not liable for any loss of data, work, time or any other damage
-arising from its use (see [LICENSE](LICENSE)). Notify mode never closes
-anything.
+**Please read this before turning on Ask or Strict.**
+
+- **App limits can close other programs.** Ask and Strict close apps for
+  you, and Strict can force-close them (end their process). **Unsaved work,
+  documents, downloads, game progress, calls or any other data in those
+  programs can be lost.** Screen Time asks every app to close the normal
+  way first, and Strict can give you time to save, but whether an app saves
+  its data is up to that app. Website limits close the browser tab.
+- **You choose to use these features, at your own risk.** Ask and Strict
+  are off until you turn them on, and Strict asks you to confirm first.
+  Notify mode (the default) never closes anything.
+- **Times are estimates.** Screen time, website time and limits are worked
+  out from which window is in front, keyboard and mouse activity, audio and
+  the browser's address bar. They can be wrong or incomplete, and limits
+  can fire early, late or not at all. Don't rely on Screen Time where
+  accuracy matters (billing, work hours, legal or medical purposes).
+- **Not a security or parental-control tool.** Anyone with access to the
+  PC can change the settings, stop Fenn or the plugin, or use another
+  program or browser. Don't rely on it to supervise or protect anyone.
+- **No warranty, no liability.** Screen Time is provided "as is", without
+  warranty of any kind. To the fullest extent the law allows, its author
+  and contributors are not liable for any loss of data, work, income or
+  time, or any other direct, indirect, incidental or consequential damage
+  arising from installing or using it, even if told such damage is
+  possible. See [LICENSE](LICENSE).
+- **Not affiliated.** Screen Time is an independent plugin. It is not made,
+  endorsed or supported by Apple, Microsoft, Fenn's developers, or any app
+  or website it shows. App and website names and icons belong to their
+  owners and are shown only to identify them; icons come from your own PC.
+
+By installing or using Screen Time you accept these terms. If you don't,
+don't install it, or keep the limit mode on Notify.
 
 ## How it works (for developers)
 

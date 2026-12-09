@@ -45,8 +45,8 @@ GAP = 12
 RANGES = ["day", "week", "month"]
 IDLE_CHOICES = [1, 2, 5, 10, 15, 30]
 GOAL_CHOICES = [0, 60, 120, 180, 240, 360, 480]
-LIMIT_CHOICES = [0, 15, 30, 60, 120, 180, 240, 0.05]  # TEST: the last one is 3 seconds, for trying limits out
-LIMIT_LABELS = ["Off", "15 m", "30 m", "1 h", "2 h", "3 h", "4 h", "3 s (test)"]
+LIMIT_CHOICES = [0, 15, 30, 60, 120, 180, 240]
+LIMIT_LABELS = ["Off", "15 m", "30 m", "1 h", "2 h", "3 h", "4 h"]
 RETENTION_CHOICES = [90, 365, 0]
 NICE = [15, 30, 60, 120, 180, 240, 360, 480, 600, 720, 960, 1440]
 GRID_STEP = {15: 5, 30: 15, 60: 30, 120: 60, 180: 60, 240: 120, 360: 120,
@@ -1408,7 +1408,9 @@ MODE_TEXT = {
               "still running 5 seconds after the normal close is force-closed.",
 }
 DISCLAIMER = ("Ask and Strict close apps, and Strict can force-close them: unsaved work or data can be lost. "
-              "You use them at your own risk; the plugin comes with no warranty (see the README and LICENSE).")
+              "You use them at your own risk; the plugin comes with no warranty and its author isn't liable "
+              "for any loss (see the README and LICENSE).")
+STRICT_ACCEPT = "By turning on Strict you accept this."
 
 
 def mode_card(w):
@@ -1423,7 +1425,7 @@ def mode_card(w):
         inner += [fenn.divider(),
                   fenn.row([fenn.icon("warning", size=18, color="orange", fill=True),
                             T("Turn on Strict?", "body", None, True)], gap=8),
-                  text_block(MODE_TEXT["strict"] + " " + DISCLAIMER, w - 28, "text"),
+                  text_block(MODE_TEXT["strict"] + " " + DISCLAIMER + " " + STRICT_ACCEPT, w - 28, "text"),
                   fenn.row([fenn.button("strict_yes", label="Turn on Strict", icon="warning", primary=True),
                             fenn.button("strict_no", label="Cancel")], gap=8)]
     elif mode != "notify":
