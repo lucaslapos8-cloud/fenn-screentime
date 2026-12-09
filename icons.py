@@ -166,6 +166,10 @@ class Icons(object):
             self.pending.add(key)
         self.jobs.put((key, exe_path))
 
+    def request_app(self, key, aumid):
+        """An app id (an installed web app): its Start menu icon."""
+        self.request(key, "shell:AppsFolder\\" + aumid)
+
     def _work(self):
         try:
             ole32.CoInitializeEx(None, 0x2)
@@ -175,7 +179,7 @@ class Icons(object):
             key, path = self.jobs.get()
             data = None
             try:
-                if os.path.isfile(path):
+                if path.startswith("shell:") or os.path.isfile(path):
                     data = exe_png(path)
             except Exception:
                 data = None

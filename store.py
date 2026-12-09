@@ -270,7 +270,11 @@ def new_day(ds):
             "happs": [{} for _ in range(24)],
             "sites": {},  # browser key -> {site: seconds}; sites are host names or "~private"
             "lstate": {},  # app key -> {"extra": s, "ignored", "warned", "closed"} for today's limit
-            "hsites": [{} for _ in range(24)]}  # per hour: {"browser key|site": seconds}
+            "hsites": [{} for _ in range(24)],  # per hour: {"browser key|site": seconds}
+            # Apps watched or listened to in another visible window: "apps"/"sites" like
+            # above (overlapping the app in front); "extra" is clock time with no app in
+            # front counted (watching without touching the PC), per hour and app in "hextra".
+            "watch": {"apps": {}, "sites": {}, "extra": 0.0, "hextra": [{} for _ in range(24)]}}
 
 
 def clean_day(raw, ds):
@@ -308,6 +312,20 @@ def clean_day(raw, ds):
                 clean = dict((str(k), _num(v)) for k, v in per.items() if _num(v) > 0)
                 if clean:
                     day["sites"][str(b)] = clean
+    wt = raw.get("watch")
+    if isinstance(wt, dict):
+        w = day["watch"]
+        if isinstance(wt.get("apps"), dict):
+            w["apps"] = dict((str(k), _num(v)) for k, v in wt["apps"].items() if _num(v) > 0)
+        if isinstance(wt.get("sites"), dict):
+            for b, per in wt["sites"].items():
+                if isinstance(per, dict):
+                    w["sites"][str(b)] = dict((str(k), _num(v)) for k, v in per.items() if _num(v) > 0)
+        w["extra"] = max(0.0, _num(wt.get("extra")))
+        if isinstance(wt.get("hextra"), list):
+            for i in range(min(24, len(wt["hextra"]))):
+                if isinstance(wt["hextra"][i], dict):
+                    w["hextra"][i] = dict((str(k), _num(v)) for k, v in wt["hextra"][i].items() if _num(v) > 0)
     hs = raw.get("hsites")
     if isinstance(hs, list):
         for i in range(min(24, len(hs))):
@@ -319,7 +337,7 @@ def clean_day(raw, ds):
     if isinstance(ls, dict):
         for k, v in ls.items():
             if isinstance(v, dict):
-                day["lstate"][str(k)] = {"extra": max(0.0, _num(v.get("extra"))),
+                day["lstate"][str(k)] = {"extra": max(0.0, _num(v.get("extra"))), "base": max(0.0, _num(v.get("base"))),
                                          "ignored": bool(v.get("ignored")), "warned": bool(v.get("warned")),
                                          "closed": bool(v.get("closed"))}
     al = raw.get("alerted")
@@ -346,6 +364,8 @@ def default_settings():
         "hidden_sites": [],  # left out of browsers' website lists (their web-app row stays)
         "web_apps": {},      # site -> True/False: shown as its own app or not (else WEB_APPS decides)
         "sites": True,  # websites in browsers (host names only)
+        "limit_base": False,     # limits count from when they were set (migration done)
+        "watching": True,        # include apps watched or listened to in another visible window
         "limit_mode": "notify",  # notify | ask | strict: what happens when an app reaches its limit
         "strict_save": True,     # Strict: 30 s to save first, then once 15 s more
         "strict_ok": False,      # the user confirmed Strict's warning once
@@ -359,7 +379,7 @@ def merge_settings(raw):
     if not isinstance(raw, dict):
         return s
     for k in ("fullscreen_active", "paused", "clock24", "island", "alerts", "ignored_user_edited",
-              "sites", "show_private", "strict_save", "strict_ok"):
+              "sites", "show_private", "strict_save", "strict_ok", "limit_base", "watching"):
         if isinstance(raw.get(k), bool):
             s[k] = raw[k]
     if raw.get("idle_min") in (1, 2, 5, 10, 15, 30):
@@ -479,6 +499,11 @@ class Store(object):
                           for b, per in day["sites"].items()),
             "lstate": day["lstate"],
             "hsites": [dict((k, round(v, 1)) for k, v in h.items() if v >= 0.05) for h in day["hsites"]],
+            "watch": {"apps": dict((k, round(v, 1)) for k, v in day["watch"]["apps"].items()),
+                      "sites": dict((b, dict((k, round(v, 1)) for k, v in per.items()))
+                                    for b, per in day["watch"]["sites"].items()),
+                      "extra": round(day["watch"]["extra"], 1),
+                      "hextra": [dict((k, round(v, 1)) for k, v in h.items()) for h in day["watch"]["hextra"]]},
         }
         self.app.save("day-" + ds, out)
 
@@ -498,9 +523,14 @@ class Store(object):
     def mark(self, ds):
         self.dirty.add(ds)
 
+    def watching(self):
+        return bool(self.settings.get("watching"))
+
     def day_total(self, ds):
         day = self.days.get(ds)
-        return day["total"] if day else 0.0
+        if not day:
+            return 0.0
+        return day["total"] + (day["watch"]["extra"] if self.watching() else 0.0)
 
     def purge(self, keys):
         """Removes these apps from every stored day and from apps.json (used
@@ -510,6 +540,8 @@ class Store(object):
             for k in [k for k in day["apps"] if k in keys]:
                 sec = day["apps"].pop(k)
                 day["sites"].pop(k, None)
+                day["watch"]["apps"].pop(k, None)
+                day["watch"]["sites"].pop(k, None)
                 day["total"] = max(0.0, day["total"] - sec)
                 left = sec
                 for i in range(24):
@@ -590,8 +622,11 @@ class Store(object):
         return DEFAULT_CATS.get(key, "Other")
 
     def add_app(self, key, name, path, now):
-        self.apps[key] = {"name": name, "path": path or "",
-                          "cat": DEFAULT_CATS.get(key, "Other"), "first": now}
+        cat = DEFAULT_CATS.get(key, "Other")
+        if key.startswith("pwa:"):  # installed web apps: Instagram is Social wherever it runs
+            by_name = dict((n.lower(), c) for n, c in WEB_APPS.values())
+            cat = by_name.get((name or "").lower(), "Other")
+        self.apps[key] = {"name": name, "path": path or "", "cat": cat, "first": now}
         self.save_apps()
 
     def set_category(self, key, cat):
@@ -658,11 +693,13 @@ class Store(object):
             return None
         return base
 
-    def day_apps(self, day):
+    def day_apps(self, day, part=None):
         """The day's time per app, with web apps as their own apps and their
-        time taken out of the browsers they ran in."""
-        out = dict(day["apps"])
-        for b, per in day["sites"].items():
+        time taken out of the browsers they ran in. part: the day (default)
+        or day["watch"]."""
+        part = part or day
+        out = dict(part["apps"])
+        for b, per in part["sites"].items():
             for site, v in per.items():
                 w = self.web_app_of(site)
                 if w:
@@ -687,6 +724,8 @@ class Store(object):
         hour_cats = [{} for _ in range(24)]
         sites = {}
         raw_apps = {}  # browsers with their web apps' time still in
+        watched = 0.0  # seconds of apps watched in another window (switch on)
+        watch_on = self.watching()
         per_day = []
         days_with = 0
         switches = 0
@@ -696,11 +735,12 @@ class Store(object):
         busiest = None
         for ds in dates:
             day = self.days.get(ds)
-            if day is None or day["total"] <= 0:
+            extra = day["watch"]["extra"] if (day is not None and watch_on) else 0.0
+            if day is None or day["total"] + extra <= 0:
                 per_day.append((ds, 0.0, {}))
                 continue
             days_with += 1
-            t = day["total"]
+            t = day["total"] + extra
             total += t
             dcats = {}
             for b, per in day["sites"].items():
@@ -714,6 +754,25 @@ class Store(object):
                 c = self.cat_of(k)
                 dcats[c] = dcats.get(c, 0.0) + v
                 cats[c] = cats.get(c, 0.0) + v
+            if watch_on:
+                wpart = day["watch"]
+                for b, per in wpart["sites"].items():
+                    into = sites.setdefault(b, {})
+                    for k, v in per.items():
+                        into[k] = into.get(k, 0.0) + v
+                for k, v in wpart["apps"].items():
+                    raw_apps[k] = raw_apps.get(k, 0.0) + v
+                for k, v in self.day_apps(day, wpart).items():
+                    apps[k] = apps.get(k, 0.0) + v
+                    watched += v
+                    c = self.cat_of(k)
+                    dcats[c] = dcats.get(c, 0.0) + v
+                    cats[c] = cats.get(c, 0.0) + v
+                for i in range(24):
+                    for k, v in wpart["hextra"][i].items():
+                        hours[i] += v
+                        c = self.cat_of(k)
+                        hour_cats[i][c] = hour_cats[i].get(c, 0.0) + v
             for i in range(24):
                 hours[i] += day["hours"][i]
                 known = 0.0
@@ -753,6 +812,7 @@ class Store(object):
             "hour_cats": hour_cats,
             "sites": sites,
             "raw_apps": raw_apps,
+            "watched": watched,
             "per_day": per_day,
             "days_with_data": days_with,
             "switches": switches,

@@ -15,6 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fenn
 import draw as d
+import audio
 import icons
 import popup
 import sites
@@ -31,6 +32,7 @@ app = fenn.Plugin()
 db = store.Store(app)
 ICONS = icons.Icons(app.data_dir)
 HELPER = sites.Helper()
+AUDIO = audio.Audio()
 POPUP = popup.Popup(lambda kind, answer, info: app._inbox.put(
     {"type": "limit_answer", "kind": kind, "answer": answer, "info": info}))
 SICONS = sites.SiteIcons(app.data_dir)
@@ -96,6 +98,7 @@ R.stamp = {}
 R.last_site = None
 R.last_site_hwnd = None
 R.cur_site = None
+R.watching = []      # names of apps being watched in another window right now
 R.expanded = set()   # browsers whose websites are open in the lists
 R.cooldown = {}      # app key -> monotonic time before which no new popup opens for it
 R.kills = {}         # app key -> (monotonic time, pids) to force-close if still running
@@ -224,8 +227,8 @@ def roll_date(now):
 
 def current_site(fg):
     """The website in the foreground browser window, "~private", or None."""
-    if not S["sites"] or fg is None or not fg.path:
-        return None
+    if not S["sites"] or fg is None or not fg.path or fg.aumid:
+        return None  # installed web apps count as themselves, never as browser time
     kind = sites.browser_kind(fg.path)
     if not kind:
         return None
@@ -256,7 +259,9 @@ def credit(now, dt, stall, key, fg, site=None):
             db.add_app(key, fg.name, fg.path, now)
         elif fg.path and info.get("path") != fg.path:
             info["path"] = fg.path
-        if fg.path:
+        if fg.aumid:
+            ICONS.request_app(key, fg.aumid)
+        elif fg.path:
             ICONS.request(key, fg.path)
     day["total"] += dt
     day["apps"][key] = day["apps"].get(key, 0.0) + dt
@@ -346,6 +351,63 @@ def sample():
         R.cur_key = None
         R.cur_site = None
         no_credit(dt, stall)
+    if not locked:
+        try:
+            watch_tick(now, dt, fg, key if active else None, ignored)
+        except Exception:
+            log_err("watch")
+
+
+WATCH_VISIBLE = 0.4  # a window counts as watched when at least this much of it is uncovered
+
+
+def watch_tick(now, dt, fg, front_key, ignored):
+    """Apps making sound in a visible window other than the one in front:
+    YouTube in a second window while you chat. Recorded apart from normal
+    time; the "watching" switch decides whether lists and totals include it.
+    A minimized or covered player (Spotify in the tray) never counts."""
+    R.watching = []
+    playing = AUDIO.playing()
+    if not playing:
+        return
+    found = []
+    for hwnd in winapi.windows_of(playing):
+        if fg is not None and hwnd == fg.hwnd:
+            continue
+        if winapi.visible_fraction(hwnd) < WATCH_VISIBLE:
+            continue
+        info = winapi.window_info(hwnd)
+        if info is None or info.key.startswith("~") or info.key in ignored or info.key == front_key:
+            continue
+        if any(f[0].key == info.key for f in found):
+            continue
+        site = current_site(info)
+        found.append((info, site))
+    if not found:
+        return
+    day = db.day(R.cur_ds)
+    w = day["watch"]
+    hour = time.localtime(now).tm_hour
+    for info, site in found:
+        k = info.key
+        if k not in db.apps:
+            db.add_app(k, info.name, info.path, now)
+            if info.aumid:
+                ICONS.request_app(k, info.aumid)
+            elif info.path:
+                ICONS.request(k, info.path)
+        w["apps"][k] = w["apps"].get(k, 0.0) + dt
+        if site:
+            per = w["sites"].setdefault(k, {})
+            per[site] = per.get(site, 0.0) + dt
+            SICONS.request(site, info.path)
+        if front_key is None:  # nothing in front counted: this is screen time of its own
+            share = dt / len(found)
+            w["hextra"][hour][k] = w["hextra"][hour].get(k, 0.0) + share
+        R.watching.append(db.name_of(k))
+    if front_key is None:
+        w["extra"] += dt
+    db.mark(R.cur_ds)
 
 
 # ------------------------------------------------------------ alerts / badge
@@ -392,7 +454,14 @@ def drop_expired_limits():
 
 
 def lstate(day, key):
-    return day["lstate"].setdefault(key, {"extra": 0.0, "ignored": False, "warned": False, "closed": False})
+    return day["lstate"].setdefault(key, {"extra": 0.0, "base": 0.0, "ignored": False, "warned": False,
+                                          "closed": False})
+
+
+def limit_used(day, key):
+    """Time that counts toward today's limit: only from when it was set (on the day it was set)."""
+    st = day["lstate"].get(key) or {}
+    return max(0.0, db.day_app_seconds(day, key) - st.get("base", 0.0))
 
 
 def show_popup(kind, key, hwnd=0, seconds=None, preview=False):
@@ -413,7 +482,7 @@ def check_limit(day, key, fg, site=None):
     st = lstate(day, key)
     if st["ignored"]:
         return
-    used = db.day_app_seconds(day, key)
+    used = limit_used(day, key)
     eff = lim * 60 + st["extra"]
     mode = "notify" if protected(key) else S["limit_mode"]
     if not st["warned"] and lim >= 10 and eff - 300 <= used < eff:
@@ -501,7 +570,7 @@ def on_limit_answer(msg):
             return
         day = db.day(R.cur_ds)
         st = lstate(day, key)
-        used = db.day_app_seconds(day, key)
+        used = limit_used(day, key)
         base = limit_of(key) * 60
         now = time.monotonic()
         web = key.startswith("web:")
@@ -591,7 +660,11 @@ def status_chip():
         return "Not counted", d.GREY
     if st == "active":
         name = db.name_of(R.cur_key) if R.cur_key else ""
+        if R.watching and S["watching"]:
+            name = (name + " + " if name else "") + R.watching[0]
         return ("Tracking \u00b7 " + name if name else "Tracking"), d.GREEN
+    if R.watching and S["watching"]:
+        return "Watching \u00b7 " + R.watching[0], d.GREEN
     return "Idle", d.YELLOW
 
 
@@ -624,6 +697,7 @@ def build_hero(w, dates, agg):
         cv.label(right, 44, "Total", size=10.5, color="faint", anchor="end")
         cv.label(right, 60, tot, size=13, color="text", anchor="end", bold=True)
     text, direction = db.compare(R.rng, R.anchor, dates, agg, S["week_start"])
+    used_x = 16
     if text:
         text = d.fit(text, 11.5, w - 60)
         if direction:
@@ -632,8 +706,17 @@ def build_hero(w, dates, agg):
             cv.rect(16, 72, pw, 22, fill=d.alpha(col, 0.16), radius=11)
             cv.glyph(29, 83, "arrow-up" if direction == "up" else "arrow-down", size=12, color=col)
             cv.label(42, 83, text, size=11.5, color="text")
+            used_x = 16 + pw
         else:
             cv.label(16, 83, text, size=11.5, color="dim")
+            used_x = 16 + d.tw(text, 11.5)
+    if agg.get("watched", 0) >= 60:
+        amount = store.fmt_dur(agg["watched"])
+        room = right - used_x - 12
+        for note in ("incl. %s watched in other windows" % amount, "incl. %s watched" % amount, "+%s watched" % amount):
+            if d.tw(note, 10) <= room:
+                cv.label(right, 83, note, size=10, color="faint", anchor="end")
+                break
     if viewing_today(dates):
         label, col = status_chip()
         room = max(60.0, w - 32 - d.tw(big_txt, 30, True) - 24 - 26)
@@ -1279,7 +1362,8 @@ def view_limits(w):
     if limits:
         today_apps = db.day(R.cur_ds)["apps"]
         keys = sorted(limits.keys(), key=lambda k: -today_apps.get(k, 0.0))
-        rows = [reg(limit_row(w, k, today_apps.get(k, 0.0), limits[k]), "lim-" + k) for k in keys
+        today = db.day(R.cur_ds)
+        rows = [reg(limit_row(w, k, limit_used(today, k), limits[k]), "lim-" + k) for k in keys
                 if limit_of(k)]
         kids.append(fenn.column(rows, gap=6))
     else:
@@ -1326,6 +1410,11 @@ def view_settings(w):
                        IDLE_CHOICES.index(S["idle_min"])),
             fenn.toggle("fullscreen", S["fullscreen_active"], "Keep counting during fullscreen video or games"),
             fenn.toggle("pause", S["paused"], "Pause tracking"),
+            fenn.toggle("watching", S["watching"], "Include apps you watch or listen to in another window"),
+            text_block("On: a video or song playing in a window you can see (YouTube in a second window while "
+                       "you chat) counts for that app too, and watching without touching the PC counts as "
+                       "screen time. Players that are minimized or covered (Spotify in the tray) never count. "
+                       "Off: only the window in front counts.", w),
             text_block("Tracks only while Fenn is running. Nothing leaves this PC; "
                        "window titles and keystrokes are never recorded.", w),
             fenn.divider(),
@@ -1450,7 +1539,7 @@ def tile_view():
                          fenn.column([T("Paused", "body", None, True), T("Screen Time", "small", "dim")], gap=0)],
                         gap=6, align="center")
     big = store.fmt_compact(total)
-    today_apps = [(k, v) for k, v in db.day_apps(db.day(R.cur_ds)).items() if k not in set(S["hidden"])]
+    today_apps = [(k, v) for k, v in db.aggregate([R.cur_ds])["apps"].items() if k not in set(S["hidden"])]
     key = max(today_apps, key=lambda kv: kv[1])[0] if today_apps else None
     if size == "small":
         return fenn.column([tile_lead(total, 22), T(big, "small", None, True)], gap=2, align="center",
@@ -1607,14 +1696,22 @@ def handle(eid, kind, value):
         db.set_category(R.app_key, store.CAT_NAMES[idx])
     elif eid == "limit" and isinstance(idx, int) and 0 <= idx < len(LIMIT_CHOICES) and R.app_key:
         minutes = LIMIT_CHOICES[idx]
+        day = db.day(R.cur_ds)
+        had = S["limits"].get(R.app_key)
         if minutes and not protected(R.app_key):
-            old = S["limits"].get(R.app_key) or {"span": "always", "until": None}
+            old = had or {"span": "always", "until": None}
             S["limits"][R.app_key] = {"min": minutes, "span": old.get("span", "always"),
                                       "until": old.get("until")}
+            if had is None:  # a new limit counts from now, not from what was already used today
+                day["lstate"].pop(R.app_key, None)
+                lstate(day, R.app_key)["base"] = db.day_app_seconds(day, R.app_key)
+            else:
+                st = lstate(day, R.app_key)
+                st["warned"] = st["closed"] = False
         else:
             S["limits"].pop(R.app_key, None)
+            day["lstate"].pop(R.app_key, None)
         clear_flag(R.app_key)
-        st = db.day(R.cur_ds)["lstate"].pop(R.app_key, None)
         db.mark(R.cur_ds)
         db.save_settings()
     elif eid == "limit_for" and isinstance(idx, int) and 0 <= idx < len(store.LIMIT_SPANS) and R.app_key:
@@ -1678,7 +1775,7 @@ def handle(eid, kind, value):
             set_notice("Its history is deleted.")
         else:
             R.forget_armed = time.monotonic() + 5.0
-    elif eid in ("sites", "show_private"):
+    elif eid in ("sites", "show_private", "watching"):
         S[eid] = bool(value)
         db.save_settings()
     elif eid.startswith("unhide:"):
@@ -1922,6 +2019,16 @@ try:
 except Exception:
     log_err("rekey")
 drop_expired_limits()
+if S["limits"] and not S.get("limit_base"):
+    # Limits from before limits counted from when they were set: count from now.
+    _day = db.day(R.cur_ds)
+    for _k in S["limits"]:
+        _st = lstate(_day, _k)
+        _st["base"] = db.day_app_seconds(_day, _k)
+        _st["warned"] = _st["closed"] = False
+    db.mark(R.cur_ds)
+S["limit_base"] = True
+db.save_settings()
 db.day(R.cur_ds)
 for _k, _info in list(db.apps.items()):
     if _info.get("path"):

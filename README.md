@@ -45,12 +45,17 @@ your most used apps with their own icons, a daily goal and per-app limits.
   their own (marked "web"), wherever you use them. Their time comes out of
   the browser's row, so nothing counts twice; the browser's website list
   still shows them. Any site can be made an app (or not) on its page.
+- **Installed web apps** (Instagram from the Microsoft Store, sites
+  installed as apps from Edge or Chrome) count as apps of their own with
+  their own name and icon, never as browser time.
 - **Website pages:** click a site for its last 14 days, category, a daily
   limit, and the hide options. At a site's limit, Ask and Strict close the
   site's tab (Ctrl+W in that browser window).
 - **Limits:** a daily goal (1 to 8 hours) and per-app daily limits (15 min
   to 4 h) with progress bars. A limit stays until you turn it off, or for
-  today, 7 or 30 days. Five minutes before a limit, a small "5 minutes
+  today, 7 or 30 days. A new limit counts from the moment you set it: time
+  already used that day doesn't count toward it (it still shows in the
+  app's totals). Five minutes before a limit, a small "5 minutes
   left" pill appears at the top of the screen. At the limit, one of three
   modes (Limits page):
   - **Notify:** a warning badge on Fenn's island and the Limits page opens.
@@ -78,6 +83,16 @@ second for it, but only while you are actually using the PC:
 - **Locked, asleep:** nothing counts while the PC is locked or asleep; a
   single step never adds more than 2.5 seconds, so sleep and clock jumps add
   nothing.
+- **Watching in another window** (Settings, on by default): a video or song
+  playing in a window you can see, like YouTube in a second window while you
+  chat, counts for that app too, and watching it without touching the PC
+  counts as screen time. "Playing" means Windows hears sound from that
+  program right now; "you can see it" means at least 40% of the window is
+  uncovered and not minimized, so Spotify playing in the tray never counts.
+  Your total still counts each minute once; app times can then add up to
+  more than the total, and the Overview says how much was watched. Switch it
+  off to count only the window in front. Limits always count only the
+  window in front.
 - **Only real windows:** a window counts only if Windows would show it on
   the taskbar and in Alt+Tab, so overlays (NVIDIA, Game Bar, Discord), tool
   windows, hidden and background windows never count, whatever app they
@@ -174,6 +189,10 @@ anything.
   one short-lived PowerShell process per popup, answering one line.
   `winapi.py` closes apps by posting WM_CLOSE to their windows and, in
   Strict, ending the processes left after 5 seconds.
+- `audio.py`: Windows Core Audio sessions on every output device; programs
+  whose sound level is above silence (matched by exe path, because browsers
+  play from helper processes). `winapi.visible_fraction()` checks which
+  window is on top at 24 points over a window.
 - `store.py`: day files, categories, periods and aggregation, CSV export.
 - `main.py`: sampling once a second, alerts, the tile and every page.
   Charts are drawn on Fenn canvases that remember their clickable areas
@@ -205,6 +224,9 @@ Nook contributors).
 - Websites in browsers with site icons, private browsing as its own row.
 - Web apps (YouTube, Instagram, ...) as their own apps; website pages with
   limits that close the tab; hide sites from browser lists; a Social category.
+- Installed web apps (Store and PWA) are their own apps, not browser time.
+- Limits count from when they're set.
+- Apps watched or listened to in another visible window, with a switch.
 - Hide apps from the lists while still counting them.
 - App limits that last until you turn them off, or for today, 7 or 30 days;
   Notify, Ask and Strict modes with the Time Limit window; a 5-minute warning.

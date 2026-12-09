@@ -119,10 +119,118 @@ OVERRIDES = {
 }
 
 
+# ------------------------------------------------------------ app ids (AUMID)
+
+ole32 = ctypes.OleDLL("ole32")
+shell32 = ctypes.WinDLL("shell32")
+try:
+    ole32.CoInitializeEx(None, 0x2)
+except OSError:
+    pass
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [("a", wintypes.DWORD), ("b", wintypes.WORD), ("c", wintypes.WORD), ("d", ctypes.c_ubyte * 8)]
+
+
+class PROPERTYKEY(ctypes.Structure):
+    _fields_ = [("fmtid", GUID), ("pid", wintypes.DWORD)]
+
+
+class PROPVARIANT(ctypes.Structure):
+    _fields_ = [("vt", ctypes.c_ushort), ("r1", ctypes.c_ushort), ("r2", ctypes.c_ushort), ("r3", ctypes.c_ushort),
+                ("ptr", ctypes.c_void_p), ("extra", ctypes.c_void_p)]
+
+
+def _guid(text):
+    g = GUID()
+    ole32.CLSIDFromString(ctypes.c_wchar_p(text), ctypes.byref(g))
+    return g
+
+
+def _vcall(ptr, index, argtypes, restype=ctypes.HRESULT):
+    vtbl = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[index])
+
+
+_IID_IPropertyStore = _guid("{886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}")
+_PKEY_AUMID = PROPERTYKEY(_guid("{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}"), 5)
+_sig(shell32.SHGetPropertyStoreForWindow, [wintypes.HWND, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)],
+     ctypes.HRESULT)
+_aumid_cache = {}
+
+
+def window_aumid(hwnd):
+    """The window's AppUserModelID, or None. Installed web apps (PWAs) have
+    their own even though a browser runs them."""
+    if hwnd in _aumid_cache:
+        return _aumid_cache[hwnd]
+    out = None
+    ps = ctypes.c_void_p()
+    try:
+        shell32.SHGetPropertyStoreForWindow(hwnd, ctypes.byref(_IID_IPropertyStore), ctypes.byref(ps))
+        pv = PROPVARIANT()
+        try:
+            _vcall(ps, 5, [ctypes.POINTER(PROPERTYKEY), ctypes.POINTER(PROPVARIANT)])(
+                ps, ctypes.byref(_PKEY_AUMID), ctypes.byref(pv))
+            if pv.vt == 31 and pv.ptr:  # VT_LPWSTR
+                out = ctypes.wstring_at(pv.ptr)
+        finally:
+            ole32.PropVariantClear(ctypes.byref(pv))
+            _vcall(ps, 2, [], ctypes.c_ulong)(ps)
+    except (OSError, ValueError):
+        out = None
+    if len(_aumid_cache) > 256:
+        _aumid_cache.clear()
+    _aumid_cache[hwnd] = out
+    return out
+
+
+def web_app_id(aumid):
+    """For a browser window: the id of the installed web app it shows (a
+    Store web app like Instagram, or one installed from the browser), else None."""
+    if not aumid:
+        return None
+    if "_crx_" in aumid or "!" in aumid:
+        return aumid
+    return None
+
+
+_IID_IShellItem = _guid("{43826D1E-E718-42EE-BC55-A1E261C37BFE}")
+_sig(shell32.SHCreateItemFromParsingName, [wintypes.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(GUID),
+                                           ctypes.POINTER(ctypes.c_void_p)], ctypes.HRESULT)
+_sig(ole32.CoTaskMemFree, [ctypes.c_void_p], None)
+_app_names = {}
+
+
+def app_name(aumid):
+    """The name Windows shows for an app id (Start menu), or None."""
+    if aumid in _app_names:
+        return _app_names[aumid]
+    name = None
+    item = ctypes.c_void_p()
+    try:
+        shell32.SHCreateItemFromParsingName("shell:AppsFolder\\" + aumid, None, ctypes.byref(_IID_IShellItem),
+                                            ctypes.byref(item))
+        buf = ctypes.c_void_p()
+        try:
+            _vcall(item, 5, [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)])(item, 0, ctypes.byref(buf))
+            if buf.value:
+                name = ctypes.wstring_at(buf.value).strip() or None
+                ole32.CoTaskMemFree(buf)
+        finally:
+            _vcall(item, 2, [], ctypes.c_ulong)(item)
+    except (OSError, ValueError):
+        name = None
+    _app_names[aumid] = name
+    return name
+
+
 class Fg(object):
     """The foreground app: hwnd, pid, key (lowercase exe name), exe path, friendly name, fullscreen flag."""
 
-    def __init__(self, hwnd, pid, key, path, name, fullscreen):
+    def __init__(self, hwnd, pid, key, path, name, fullscreen, aumid=None):
+        self.aumid = aumid  # set for installed web apps: their own app id
         self.hwnd = hwnd
         self.pid = pid
         self.key = key
@@ -333,7 +441,11 @@ def foreground():
     hwnd = u32.GetForegroundWindow()
     if not hwnd:
         return None
-    hwnd = root_window(hwnd)
+    return window_info(root_window(hwnd))
+
+
+def window_info(hwnd):
+    """An Fg for any top-level window (the one in front, or one being watched)."""
     if _class_name(hwnd) in SHELL_CLASSES:
         return Fg(hwnd, 0, SHELL_KEY, "", "Desktop", False)
     if not is_app_window(hwnd):
@@ -353,13 +465,19 @@ def foreground():
             path = real
             key = exe_key(real)
     key, name = identify(path, key)
+    aumid = None
+    if browser_exe(path):
+        aumid = web_app_id(window_aumid(hwnd))
+        if aumid:  # an installed web app (Instagram from the Store, a PWA): its own app, not the browser
+            key = "pwa:" + "".join(ch for ch in aumid.lower() if ch.isalnum() or ch in "._-")[:80]
+            name = app_name(aumid) or name
     full = False
     if key != "explorer.exe":
         try:
             full = is_fullscreen(hwnd)
         except Exception:
             full = False
-    return Fg(hwnd, pid.value, key, path, name, full)
+    return Fg(hwnd, pid.value, key, path, name, full, aumid)
 
 
 def idle_seconds():
@@ -378,6 +496,14 @@ def is_locked(fg=None):
         return True
     u32.CloseDesktop(h)
     return bool(fg is not None and fg.key in ("logonui.exe", "lockapp.exe"))
+
+
+BROWSER_EXES = set(["chrome.exe", "msedge.exe", "brave.exe", "opera.exe", "vivaldi.exe", "chromium.exe",
+                    "thorium.exe", "arc.exe", "yandex.exe", "firefox.exe"])
+
+
+def browser_exe(path):
+    return ntpath.basename(path or "").lower() in BROWSER_EXES
 
 
 def is_fullscreen(hwnd):
@@ -504,6 +630,58 @@ def send_ctrl_w():
     u32.keybd_event(0x57, 0, 0, None)
     u32.keybd_event(0x57, 0, up, None)
     u32.keybd_event(0x11, 0, up, None)
+
+
+# ------------------------------------------------- windows being watched
+
+_sig(u32.WindowFromPoint, [wintypes.POINT], wintypes.HWND)
+_sig(u32.IsIconic, [wintypes.HWND], wintypes.BOOL)
+_sig(u32.GetSystemMetrics, [ctypes.c_int], ctypes.c_int)
+
+
+def windows_of(paths):
+    """Top-level app windows (taskbar kind, not minimized) of programs with these exe paths (lowercase)."""
+    paths = set(paths)
+    out = []
+
+    def cb(hwnd, lparam):
+        if not u32.IsWindowVisible(hwnd) or u32.IsIconic(hwnd):
+            return True
+        pid = wintypes.DWORD()
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        path = exe_path(pid.value)
+        if path and path.lower() in paths and is_app_window(hwnd):
+            out.append(hwnd)
+        return True
+
+    proc = WNDENUMPROC(cb)
+    u32.EnumWindows(proc, 0)
+    return out
+
+
+def visible_fraction(hwnd, cols=6, rows=4):
+    """How much of the window can be seen (0..1): at points spread over it,
+    is this window the one on top? Off-screen parts count as hidden."""
+    r = wintypes.RECT()
+    if not u32.GetWindowRect(hwnd, ctypes.byref(r)):
+        return 0.0
+    vx, vy = u32.GetSystemMetrics(76), u32.GetSystemMetrics(77)  # virtual screen
+    vw, vh = u32.GetSystemMetrics(78), u32.GetSystemMetrics(79)
+    w, h = r.right - r.left, r.bottom - r.top
+    if w <= 0 or h <= 0:
+        return 0.0
+    seen = total = 0
+    for i in range(cols):
+        for j in range(rows):
+            x = r.left + int(w * (i + 0.5) / cols)
+            y = r.top + int(h * (j + 0.5) / rows)
+            total += 1
+            if not (vx <= x < vx + vw and vy <= y < vy + vh):
+                continue
+            top = u32.WindowFromPoint(wintypes.POINT(x, y))
+            if top and root_window(top) == hwnd:
+                seen += 1
+    return seen / float(total) if total else 0.0
 
 
 if __name__ == "__main__":
