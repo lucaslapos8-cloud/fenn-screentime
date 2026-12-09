@@ -403,7 +403,7 @@ def merge_settings(raw):
                 span = v.get("span") if v.get("span") in LIMIT_SPANS else ("always" if until is None else "today")
             else:  # 1.0 builds stored plain minutes
                 m, until, span = int(_num(v)), None, "always"
-            if m >= 1:  # a 3-second test limit (0.05) is dropped: the release can't show or change it
+            if m > 0:  # TEST: keeps the 3-second limit (release: m >= 1)
                 s["limits"][str(k)] = {"min": m, "span": span, "until": until}
     if raw.get("limit_mode") in ("notify", "ask", "strict"):
         s["limit_mode"] = raw["limit_mode"]
