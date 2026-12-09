@@ -471,6 +471,7 @@ function Show-Card([string]$body, [string]$a, [string]$b, [bool]$countdown) {
     $Main.Visibility = "Visible"; $SheetBox.Visibility = "Collapsed"
     $Count.Visibility = $(if ($countdown) { "Visible" } else { "Collapsed" })
     $Dim.IsHitTestVisible = $true
+    $Card.Visibility = "Visible"   # a collapsed card measures 0 wide: show it (still clear) before centring
     Center
     DimTo 1
     Pop $Card $CardScale
@@ -482,6 +483,7 @@ function Show-Pill([string]$button) {
         Shrink $Card $CardScale { $Card.Visibility = "Collapsed" }
     }
     if ($button) { $PillBtn.Content = $button; $PillBtn.Visibility = "Visible" } else { $PillBtn.Visibility = "Collapsed" }
+    $Pill.Visibility = "Visible"   # measured while collapsed it is 0 wide and sits right of centre
     Center
     Pop $Pill $PillScale 0.7 0.5 420
 }
@@ -493,6 +495,7 @@ function Update-Text {
         "finished" { $Count.Text = "Closing in $t" }
         "extra"    { $PillText.Text = "$App closes in $t" }
     }
+    if ($Pill.Visibility -eq "Visible") { Center }   # the countdown changes the pill's width
 }
 function Start-Phase([string]$p, [int]$secs) {
     $script:step = $p

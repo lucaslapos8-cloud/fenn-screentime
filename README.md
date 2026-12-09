@@ -250,6 +250,8 @@ Nook contributors).
   Switch to another tab and the popup goes away; come back and it shows again.
 - The popup's blur reaches every edge of a maximized or fullscreen window, with
   square corners where the window has none.
+- The "5 minutes left" pill (and the card after "Save my work") is centred on
+  the window again.
 
 **1.0.0**
 - First release: day, week and month graphs by category, app icons, app
