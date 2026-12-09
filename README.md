@@ -246,6 +246,9 @@ Nook contributors).
 ## Changelog
 
 **1.0.1**
+- Limits work in every window at once: YouTube open in Helium and in Chrome
+  each get their own popup. Ignoring a limit in one answers them all; closing
+  a window no longer pauses the limit elsewhere.
 - Website limits cover only the page: the tabs and address bar stay usable.
   Switch to another tab and the popup goes away; come back and it shows again.
 - The popup's blur reaches every edge of a maximized or fullscreen window, with

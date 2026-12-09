@@ -102,9 +102,9 @@ R.last_site_hwnd = None
 R.cur_site = None
 R.watching = []      # names of apps being watched in another window right now
 R.expanded = set()   # browsers whose websites are open in the lists
-R.cooldown = {}      # app key -> monotonic time before which no new popup opens for it
+R.cooldown = {}      # (app key, window) -> monotonic time before which no new popup opens there
 R.kills = {}         # app key -> (monotonic time, pids) to force-close if still running
-R.tabclose = {}      # "web:<site>" -> (browser hwnd, give-up time): close that tab when it's in front
+R.tabclose = {}      # ("web:<site>", browser hwnd) -> give-up time: close that tab when it is in front
 R.forget_armed = 0.0
 R.strict_pending = False
 
@@ -523,7 +523,9 @@ def check_limit(day, key, fg, site=None):
             db.mark(R.cur_ds)
             fire_alert("%s reached its limit of %s" % (db.name_of(key), limit_text(lim)))
         return
-    if POPUP.busy() or time.monotonic() < R.cooldown.get(key, 0.0):
+    hwnd = int(fg.hwnd) if fg else 0
+    # one popup per window: the same limit in another window or browser gets its own
+    if POPUP.busy(hwnd) or time.monotonic() < R.cooldown.get((key, hwnd), 0.0):
         return
     if mode == "ask":
         kind = "ask"
@@ -538,26 +540,26 @@ def watch_site_popup():
     """A website's popup covers only the page, so the tabs stay usable: once
     its browser window shows another site, the popup goes away. Back on the
     limited site, it shows again."""
-    info = POPUP.info if POPUP.busy() else None
-    key = (info or {}).get("key") or ""
-    hwnd = (info or {}).get("hwnd")
-    if not key.startswith("web:") or not hwnd or info.get("preview"):
-        return
-    got = HELPER.latest(hwnd, max_age=3.0)
-    if not got:
-        return
-    site, private = got
-    if not private and site and "web:" + (db.web_app_of(site) or site) == key:
-        return
-    info["switched"] = True
-    POPUP.close()
+    for proc, info in POPUP.popups():
+        key = info.get("key") or ""
+        hwnd = info.get("hwnd")
+        if not key.startswith("web:") or not hwnd or info.get("preview"):
+            continue
+        got = HELPER.latest(hwnd, max_age=3.0)
+        if not got:
+            continue
+        site, private = got
+        if not private and site and "web:" + (db.web_app_of(site) or site) == key:
+            continue
+        info["switched"] = True
+        POPUP.close(proc)
 
 
 def close_tab_later(key, hwnd):
     """A website's limit: once its browser window is in front again showing
     that site, close the tab (Ctrl+W). Gives up after 6 seconds."""
     if hwnd:
-        R.tabclose[key] = (hwnd, time.monotonic() + 6.0)
+        R.tabclose[(key, int(hwnd))] = time.monotonic() + 6.0
 
 
 def finish_tab_closes():
@@ -565,9 +567,9 @@ def finish_tab_closes():
         return
     fg = winapi.foreground()
     now = time.monotonic()
-    for key, (hwnd, until) in list(R.tabclose.items()):
+    for (key, hwnd), until in list(R.tabclose.items()):
         if now > until:
-            R.tabclose.pop(key, None)
+            R.tabclose.pop((key, hwnd), None)
             continue
         if fg is None or fg.hwnd != hwnd:
             continue
@@ -575,7 +577,7 @@ def finish_tab_closes():
         site = got[0] if got and not got[1] else None
         if site and "web:" + (db.web_app_of(site) or site) == key:
             winapi.send_ctrl_w()
-            R.tabclose.pop(key, None)
+            R.tabclose.pop((key, hwnd), None)
 
 
 def close_app(key, force):
@@ -605,7 +607,8 @@ def finish_kills():
         left = winapi.alive(pids)
         fg = winapi.foreground()
         if left and fg is not None and fg.pid in left:
-            R.cooldown.pop(key, None)  # let check_limit show the popup at once
+            for ck in [ck for ck in R.cooldown if ck[0] == key]:
+                R.cooldown.pop(ck, None)  # let check_limit show the popup at once
             continue
         if left:
             killed, refused = winapi.kill(left)
@@ -626,29 +629,32 @@ def on_limit_answer(msg):
         base = limit_of(key) * 60
         now = time.monotonic()
         web = key.startswith("web:")
+        here = (key, int(info.get("hwnd") or 0))  # cooldowns are per window
         if answer == "ok":
             if web:
                 close_tab_later(key, info.get("hwnd"))
             else:
                 close_app(key, False)
-            R.cooldown[key] = now + 20
-        elif answer == "ignore:more1":
-            st["extra"] = max(st["extra"], used + 60 - base)
-        elif answer == "ignore:remind15":
-            st["extra"] = max(st["extra"], used + 900 - base)
-        elif answer == "ignore:today":
-            st["ignored"] = True
+            R.cooldown[here] = now + 20
+        elif answer.startswith("ignore:"):
+            if answer == "ignore:more1":
+                st["extra"] = max(st["extra"], used + 60 - base)
+            elif answer == "ignore:remind15":
+                st["extra"] = max(st["extra"], used + 900 - base)
+            else:
+                st["ignored"] = True
+            POPUP.close(key=key)  # the same limit's popups in other windows are answered too
         elif answer == "close":
             st["closed"] = True
             if web:
                 close_tab_later(key, info.get("hwnd"))
             else:
                 close_app(key, True)
-            R.cooldown[key] = now + 3
+            R.cooldown[here] = now + 3
         elif info.get("switched"):  # another tab: ask again as soon as the site is back
-            R.cooldown.pop(key, None)
-        else:  # closed without an answer
-            R.cooldown[key] = now + 30
+            R.cooldown.pop(here, None)
+        else:  # closed without an answer (its window closed)
+            R.cooldown[here] = now + 30
         db.mark(R.cur_ds)
     except Exception:
         log_err("limit")
