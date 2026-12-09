@@ -31,8 +31,13 @@ your most used apps with their own icons, a daily goal and per-app limits.
     your most used apps.
 - **Apps:** every app you used in the period with its icon, time and
   category. Click one for its last 14 days, today, this week and its daily
-  average; change its category (history follows), set a daily limit or
-  stop counting it.
+  average; change its category (history follows), set a daily limit, hide
+  it from the lists (it still counts in your totals) or stop counting it.
+- **Websites:** browsers get an arrow in the lists that opens the sites you
+  spent the time on, each with its icon: YouTube 24 m, CNN 10 m, and
+  "Other pages" for new tabs and settings. A browser's page lists every site
+  for the period. Private and incognito windows count as one **Private
+  browsing** row with no sites, which you can hide.
 - **Limits:** a daily goal (1 to 8 hours) and per-app limits, with progress
   bars. Reaching one shows a warning badge on Fenn's island and opens this
   page once. Limits notify; they never block apps.
@@ -49,8 +54,12 @@ second for it, but only while you are actually using the PC:
 - **Locked, asleep:** nothing counts while the PC is locked or asleep; a
   single step never adds more than 2.5 seconds, so sleep and clock jumps add
   nothing.
-- **Not counted:** the desktop, taskbar, Start, search, the lock screen and
-  Fenn itself, plus any app you choose to ignore.
+- **Only real windows:** a window counts only if Windows would show it on
+  the taskbar and in Alt+Tab, so overlays (NVIDIA, Game Bar, Discord), tool
+  windows, hidden and background windows never count, whatever app they
+  belong to. A dialog or menu counts for the app it belongs to.
+- **Not counted:** the desktop, taskbar, Start, search, the lock screen,
+  Snipping Tool and Fenn itself, plus any app you choose not to count.
 - **Apps** are told apart by their program file and named from it. Browsers
   that all ship a `chrome.exe` (Helium, Brave builds, ...) are kept apart by
   the name the program gives itself.
@@ -62,6 +71,8 @@ the pause button in the page header).
 **Display:** week starts on Monday or Sunday · 24-hour clock · accent color
 (Fenn's own or any other).
 **Alerts:** alert on limits and the goal · goal progress ring on Fenn's island.
+**Websites:** track websites in browsers · show private browsing in lists.
+**Hidden apps:** apps left out of the lists (still counted), with a button to show them again.
 **Ignored apps:** apps you stopped counting, with a button to count them again.
 **Data:** keep history for 90 days, a year or forever · **Export CSV** (to
 Downloads) · **Delete all data** (click twice).
@@ -72,20 +83,31 @@ Downloads) · **Delete all data** (click twice).
   or after it is closed, is not recorded.
 - A video in a window (not fullscreen) with no keyboard or mouse input stops
   counting after the idle limit.
-- Apps are counted by program, not by website or document: all your browsing
-  in a browser counts as that browser.
+- Websites work in Chrome, Edge, Brave, Opera, Vivaldi, Helium and other
+  Chromium browsers, and in Firefox and its relatives. Other browsers count
+  as one app. Private windows are recognised by the browser's own
+  "Incognito", "InPrivate" or "Private" label; a browser in another language
+  may show its private windows as ordinary ones.
+- Sites without an icon in the browser's cache (or only an ICO or SVG one)
+  get a coloured letter.
 - Store apps hosted by Windows' ApplicationFrameHost are recognised by their
   own program where Windows allows it.
 
 ## Privacy and network
 
 - **No network at all.** The plugin never connects anywhere.
-- Only the program name of the foreground app is used. Window titles,
-  keystrokes, screenshots and the clipboard are never read or stored.
+- Apps: only the program name of the foreground app is used. Keystrokes,
+  screenshots and the clipboard are never read.
+- Websites (can be switched off): the browser's address bar is read the way
+  screen readers do it, and only the site's name (`youtube.com`) is kept;
+  the full address, the page title and the page are never stored or passed
+  on. Firefox private windows are recognised from the window's title, which
+  is checked and not kept. Site icons are copied from the browser's own icon
+  cache on this PC (read-only copy).
 - Everything is in the plugin's data folder (`FENN_DATA_DIR`):
   `settings.json`, `apps.json` (name, program path and category of each
-  app), one `day-YYYY-MM-DD.json` per day, and `icons\` (each app's icon,
-  read from its program file once).
+  app), one `day-YYYY-MM-DD.json` per day (with time per site), `icons\`
+  (app and site icons) and `tmp\` (copies of browsers' icon caches).
 
 ## How it works (for developers)
 
@@ -96,6 +118,11 @@ Downloads) · **Delete all data** (click twice).
   second, to check detection without Fenn.
 - `icons.py`: the shell's icon for each program (`IShellItemImageFactory`),
   saved as PNG on a background thread.
+- `browser.ps1` + `sites.py`: a long-running PowerShell helper reads the
+  front browser window's address bar with UI Automation every 2 seconds
+  (only while a browser is in front) and answers with just the host name
+  and whether the window is private. Site icons come from Chromium's
+  `Favicons` and Firefox's `favicons.sqlite`.
 - `store.py`: day files, categories, periods and aggregation, CSV export.
 - `main.py`: sampling once a second, alerts, the tile and every page.
   Charts are drawn on Fenn canvases that remember their clickable areas
@@ -124,3 +151,7 @@ Nook contributors).
 **1.0.0**
 - First release: day, week and month graphs by category, app icons, app
   details, daily goal and app limits, CSV export.
+- Websites in browsers with site icons, private browsing as its own row.
+- Hide apps from the lists while still counting them.
+- Only windows that would be on the taskbar count: overlays and background
+  windows never do.

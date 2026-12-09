@@ -16,6 +16,7 @@ sys.path.insert(0, HERE)
 import fenn
 import draw as d
 import icons
+import sites
 import store
 import winapi
 
@@ -28,6 +29,8 @@ for _stream in (sys.stdout, sys.stdin):  # Fenn talks UTF-8; app names can be in
 app = fenn.Plugin()
 db = store.Store(app)
 ICONS = icons.Icons(app.data_dir)
+HELPER = sites.Helper()
+SICONS = sites.SiteIcons(app.data_dir)
 FIRST_RUN = db.load()
 S = db.settings  # mutated in place, never reassigned
 
@@ -87,6 +90,10 @@ R.glyph_until = 0.0
 R.badge = None
 R.err_seen = {}
 R.stamp = {}
+R.last_site = None
+R.last_site_hwnd = None
+R.cur_site = None
+R.expanded = set()   # browsers whose websites are open in the lists
 
 canvases = {}
 
@@ -206,8 +213,30 @@ def roll_date(now):
         R.anchor = store.today()
 
 
-def credit(now, dt, stall, key, fg):
+def current_site(fg):
+    """The website in the foreground browser window, "~private", or None."""
+    if not S["sites"] or fg is None or not fg.path:
+        return None
+    kind = sites.browser_kind(fg.path)
+    if not kind:
+        return None
+    HELPER.ask(fg.hwnd, kind)
+    got = HELPER.latest(fg.hwnd)
+    if got is None:
+        return R.last_site if R.last_site_hwnd == fg.hwnd else None
+    site, private = got
+    site = sites.PRIVATE if private else (site or None)
+    R.last_site, R.last_site_hwnd = site, fg.hwnd
+    return site
+
+
+def credit(now, dt, stall, key, fg, site=None):
     day = db.day(R.cur_ds)
+    if site:
+        per = day["sites"].setdefault(key, {})
+        if site not in per and fg is not None:
+            SICONS.request(site, fg.path)
+        per[site] = per.get(site, 0.0) + dt
     if fg is not None:
         info = db.apps.get(key)
         if info is None:
@@ -290,9 +319,17 @@ def sample():
             R.state = "idle"
     if active:
         R.cur_key = key
-        credit(now, dt, stall, key, fg)
+        site = None
+        if fg is not None:
+            try:
+                site = current_site(fg)
+            except Exception:
+                log_err("site")
+        R.cur_site = site
+        credit(now, dt, stall, key, fg, site)
     else:
         R.cur_key = None
+        R.cur_site = None
         no_credit(dt, stall)
 
 
@@ -625,9 +662,10 @@ def build_donut(w, agg):
 
 
 def top_app_text(agg, room):
-    if not agg["apps"]:
+    shown = [(k, v) for k, v in agg["apps"].items() if k not in set(S["hidden"])]
+    if not shown:
         return "\u2013"
-    key = max(agg["apps"].items(), key=lambda kv: kv[1])[0]
+    key = max(shown, key=lambda kv: kv[1])[0]
     return d.fit("%s \u00b7 %s" % (db.name_of(key), store.fmt_dur(agg["apps"][key])), 14, room, True)
 
 
@@ -672,14 +710,86 @@ def app_icon(key, name, size):
     return cv.node()
 
 
+SITE_COLORS = ["#0A84FF", "#30D158", "#FF9F0A", "#BF5AF2", "#FF375F", "#64D2FF", "#5E5CE6", "#FFD60A"]
+
+
+def site_icon(site, size):
+    """The site's icon from the browser's cache, or a coloured letter."""
+    if site == sites.PRIVATE:
+        return fenn.icon("eye-slash", size=size, color="dim")
+    if site == sites.OTHER:
+        return fenn.icon("browser", size=size, color="dim")
+    path = SICONS.icon(site)
+    if path:
+        return fenn.image(path=path, width=size, height=size)
+    col = SITE_COLORS[sum(ord(ch) for ch in site) % len(SITE_COLORS)]
+    cv = d.Canvas(size, size)
+    cv.circle(size / 2.0, size / 2.0, size / 2.0, fill=col)
+    cv.label(size / 2.0, size / 2.0, d.letter(site), size=size * 0.55, color="#FFFFFF", anchor="center", bold=True)
+    return cv.node()
+
+
 ROW_PAD = 8
 ICON = 30
+SITES_SHOWN = 8
 
 
-def app_row(w, key, sec, maxv, prefix="row-"):
-    """One app: icon, name, time and a bar; the whole text part opens the app."""
+def row_width(w):
+    return w - 2 * ROW_PAD - ICON - 10 - 4
+
+
+def site_items(total, per):
+    """[(site, seconds)] newest-biggest first, private folded into "Other pages"
+    when hidden, and the browser's time on no site as "Other pages"."""
+    per = dict(per or {})
+    if not S["show_private"] and sites.PRIVATE in per:
+        per[sites.OTHER] = per.get(sites.OTHER, 0.0) + per.pop(sites.PRIVATE)
+    rest = total - sum(v for k, v in per.items() if k != sites.OTHER)
+    if rest >= 60:
+        per[sites.OTHER] = rest
+    else:
+        per.pop(sites.OTHER, None)
+    items = [(k, v) for k, v in per.items() if v >= 1]
+    items.sort(key=lambda kv: (kv[0] == sites.OTHER, -kv[1]))
+    return items
+
+
+def site_rows(w, key, total, per, prefix, limit=SITES_SHOWN):
+    """Thin rows under a browser: icon, site, time and a slim bar."""
+    out = []
+    items = site_items(total, per)
+    col = store.CAT_COLOR.get(db.cat_of(key), d.GREY)
+    cw_ = row_width(w)
+    for site, sec in items[:limit]:
+        cv = d.Canvas(cw_, 22)
+        ttxt = store.fmt_dur(sec)
+        right = cw_
+        if site == sites.PRIVATE:
+            cv.label(right, 8, "Hide", size=11, color=d.ACCENT_HI, anchor="end", bold=True)
+            cv.region(right - d.tw("Hide", 11, True) - 8, 0, right, 22, "hidepriv")
+            right -= d.tw("Hide", 11, True) + 12
+        cv.label(right, 8, ttxt, size=11.5, color="dim", anchor="end")
+        name = sites.label(site)
+        cv.label(0, 8, d.fit(name, 12, right - d.tw(ttxt, 11.5) - 12), size=12,
+                 color="dim" if site.startswith("~") else "text")
+        frac = sec / total if total > 0 else 0.0
+        cv.rect(0, 17, right, 3, fill=d.STUB, radius=1.5)
+        cv.rect(0, 17, max(3.0, right * min(1.0, frac)), 3, fill=d.alpha(col, 0.75), radius=1.5)
+        cid = "%s%s|%s" % (prefix, key, site)
+        canvases[cid] = cv
+        out.append(fenn.row([fenn.spacer(14), site_icon(site, 16), cv.node(id=cid)], gap=5))
+    if len(items) > limit:
+        more = items[limit:]
+        out.append(fenn.row([fenn.spacer(40), T("%d more sites \u00b7 %s" % (len(more), store.fmt_dur(sum(v for _, v in more))),
+                                                "small", "faint")], gap=0))
+    return out
+
+
+def app_row(w, key, sec, maxv, per=None, prefix="row-"):
+    """One app: icon, name, time and a bar; the whole text part opens the app.
+    Browsers with websites get an arrow that opens their sites underneath."""
     cid = prefix + key
-    cw_ = w - 2 * ROW_PAD - ICON - 10 - 4
+    cw_ = row_width(w)
     h = 34
     cv = d.Canvas(cw_, h)
     cat = db.cat_of(key)
@@ -687,6 +797,10 @@ def app_row(w, key, sec, maxv, prefix="row-"):
     name = db.name_of(key)
     ttxt = store.fmt_dur(sec)
     right = cw_
+    has_sites = bool(per)
+    open_ = has_sites and key in R.expanded
+    if has_sites:
+        right -= 24
     cv.label(right, 10, ttxt, size=12.5, color="dim", anchor="end")
     room = right - d.tw(ttxt, 12.5) - 12
     nm = d.fit(name, 13, room, True)
@@ -699,13 +813,40 @@ def app_row(w, key, sec, maxv, prefix="row-"):
     cv.rect(0, 24, bw, 5, fill=d.STUB, radius=2.5)
     cv.rect(0, 24, max(5.0, bw * min(1.0, frac)), 5, fill=col, radius=2.5)
     cv.region(0, 0, cw_, h, "app:" + key)
+    if has_sites:
+        cx = cw_ - 10
+        cv.circle(cx, 17, 11, fill=d.alpha(col, 0.22) if open_ else d.STUB)
+        cv.glyph(cx, 17, "caret-up" if open_ else "caret-down", size=13, color="text")
+        cv.region(cw_ - 28, 0, cw_, h, "expand:" + key)
     canvases[cid] = cv
-    return fenn.card([fenn.row([app_icon(key, name, ICON), cv.node(id=cid)], gap=10, align="center")],
-                     padding=ROW_PAD)
+    kids = [fenn.row([app_icon(key, name, ICON), cv.node(id=cid)], gap=10, align="center")]
+    if open_:
+        kids += site_rows(w, key, sec, per, prefix + "s-")
+    return fenn.card(kids, padding=ROW_PAD, gap=6)
 
 
 def sorted_apps(agg):
     return sorted(agg["apps"].items(), key=lambda kv: -kv[1])
+
+
+def visible_apps(agg):
+    """(apps shown in lists, hidden apps) - hidden ones still count in totals."""
+    hidden = set(S["hidden"])
+    apps = sorted_apps(agg)
+    return [a for a in apps if a[0] not in hidden], [a for a in apps if a[0] in hidden]
+
+
+def hidden_note(hidden):
+    if not hidden:
+        return None
+    n = len(hidden)
+    return T("%d hidden app%s \u00b7 %s" % (n, "" if n == 1 else "s", store.fmt_dur(sum(v for _, v in hidden))),
+             "small", "faint")
+
+
+def app_rows(w, apps, agg, limit):
+    maxv = apps[0][1] if apps else 0.0
+    return fenn.column([app_row(w, key, sec, maxv, agg["sites"].get(key)) for key, sec in apps[:limit]], gap=6)
 
 
 def view_overview(w):
@@ -721,12 +862,8 @@ def view_overview(w):
     kids.append(build_donut(w, agg).node())
     kids.append(build_stats(w, dates, agg))
     kids.append(reg(d.heading(w, "Most used apps", "See all", "nav:apps"), "h-apps"))
-    apps = sorted_apps(agg)
-    maxv = apps[0][1] if apps else 0.0
-    rows = []
-    for key, sec in apps[:5]:
-        rows.append(app_row(w, key, sec, maxv))
-    kids.append(fenn.column(rows, gap=6))
+    apps, hidden = visible_apps(agg)
+    kids.append(app_rows(w, apps, agg, 5))
     return kids
 
 
@@ -734,19 +871,18 @@ def view_apps(w):
     dates, label = store.period(R.rng, R.anchor, S["week_start"])
     agg = db.aggregate(dates)
     kids = [controls(label)]
-    apps = sorted_apps(agg)
-    if not apps:
+    apps, hidden = visible_apps(agg)
+    if not apps and not hidden:
         kids.append(d.empty(w, "chart-bar", "No data yet",
                             "Screen Time counts the time you actively use apps while Fenn is running.",
                             app.dark).node())
         return kids
-    maxv = apps[0][1]
-    rows = []
-    for key, sec in apps[:SHOWN]:
-        rows.append(app_row(w, key, sec, maxv))
-    kids.append(fenn.column(rows, gap=6))
+    kids.append(app_rows(w, apps, agg, SHOWN))
     if len(apps) > SHOWN:
         kids.append(label_text("and %d more" % (len(apps) - SHOWN)))
+    note = hidden_note(hidden)
+    if note:
+        kids.append(note)
     return kids
 
 
@@ -809,7 +945,20 @@ def view_app(w):
     cur_lim = S["limits"].get(key, 0)
     kids.append(fenn.chips("limit", ["Off", "15 m", "30 m", "1 h", "2 h", "3 h", "4 h"],
                            nearest_index(LIMIT_CHOICES, cur_lim)))
+    kids.append(fenn.toggle("hide_app", key in set(S["hidden"]), "Hide from lists (still counts in totals)"))
     kids.append(fenn.toggle("ignore_app", key in set(S["ignored"]), "Don't count this app"))
+    if info.get("path") and sites.browser_kind(info["path"]):
+        dates, plabel = store.period(R.rng, R.anchor, S["week_start"])
+        agg = db.aggregate(dates)
+        per = agg["sites"].get(key)
+        kids.append(section_title("Websites \u00b7 " + plabel))
+        if per:
+            kids.append(fenn.card(site_rows(w, key, agg["apps"].get(key, 0.0), per, "d-", limit=30),
+                                  padding=ROW_PAD, gap=6))
+        elif not S["sites"]:
+            kids.append(T("Website tracking is off (Settings).", "small", "dim"))
+        else:
+            kids.append(T("No websites recorded in this period yet.", "small", "dim"))
     return kids
 
 
@@ -916,6 +1065,23 @@ def view_settings(w):
              fenn.toggle("alerts", S["alerts"], "Alert me when a limit or the daily goal is reached"),
              fenn.toggle("island", S["island"], "Show goal progress ring on Fenn's island"),
              fenn.divider(),
+             section_title("Websites"),
+             fenn.toggle("sites", S["sites"], "Track websites in browsers"),
+             fenn.toggle("show_private", S["show_private"], "Show private browsing in lists"),
+             text_block("Only the site's name is kept (youtube.com), never the full address or the page. "
+                        "Private and incognito windows count as \"Private browsing\" with no sites. "
+                        "Site icons come from your browser's own cache on this PC.", w),
+             fenn.divider(),
+             section_title("Hidden apps")]
+    hidden = sorted(S["hidden"])
+    if hidden:
+        for key in hidden:
+            kids.append(fenn.row([fenn.button("unhide:" + key, icon="eye", tooltip="Show in lists again"),
+                                  T(d.fit(db.name_of(key), 12, w - 70), "small")], gap=8))
+    else:
+        kids.append(T("No hidden apps. Hide one from its page in Apps; it still counts in your totals.",
+                      "small", "dim"))
+    kids += [fenn.divider(),
              section_title("Ignored apps")]
     ignored = sorted(k for k in S["ignored"] if k not in store.DEFAULT_IGNORED)
     if ignored:
@@ -1000,7 +1166,8 @@ def tile_view():
                          fenn.column([T("Paused", "body", None, True), T("Screen Time", "small", "dim")], gap=0)],
                         gap=6, align="center")
     big = store.fmt_compact(total)
-    key = db.top_app(R.cur_ds)
+    today_apps = [(k, v) for k, v in db.day(R.cur_ds)["apps"].items() if k not in set(S["hidden"])]
+    key = max(today_apps, key=lambda kv: kv[1])[0] if today_apps else None
     if size == "small":
         return fenn.column([tile_lead(total, 22), T(big, "small", None, True)], gap=2, align="center",
                            justify="center")
@@ -1109,6 +1276,16 @@ def do_action(act):
         if name in [c[0] for c in COLORS]:
             S["color"] = name
             db.save_settings()
+    elif act.startswith("expand:"):
+        k = act[7:]
+        if k in R.expanded:
+            R.expanded.discard(k)
+        else:
+            R.expanded.add(k)
+    elif act == "hidepriv":
+        S["show_private"] = False
+        db.save_settings()
+        set_notice("Private browsing is now part of \"Other pages\". Turn it back on in Settings.")
     elif act.startswith("cat:") and R.app_key:
         if act[4:] in store.CAT_COLOR:
             db.set_category(R.app_key, act[4:])
@@ -1147,6 +1324,22 @@ def handle(eid, kind, value):
         else:
             S["limits"].pop(R.app_key, None)
         clear_flag(R.app_key)
+        db.save_settings()
+    elif eid == "hide_app" and R.app_key:
+        cur = set(S["hidden"])
+        if value:
+            cur.add(R.app_key)
+        else:
+            cur.discard(R.app_key)
+        S["hidden"] = sorted(cur)
+        db.save_settings()
+    elif eid in ("sites", "show_private"):
+        S[eid] = bool(value)
+        db.save_settings()
+    elif eid.startswith("unhide:"):
+        cur = set(S["hidden"])
+        cur.discard(eid[7:])
+        S["hidden"] = sorted(cur)
         db.save_settings()
     elif eid == "ignore_app" and R.app_key:
         cur = set(S["ignored"])
@@ -1268,6 +1461,7 @@ def on_page_close(msg):
 
 @app.on_message("shutdown")
 def on_shutdown(msg):
+    HELPER.stop()
     try:
         db.flush()
         db.save_settings()
@@ -1306,7 +1500,7 @@ def scan_stamp():
     out = {}
     try:
         for name in os.listdir(HERE):
-            if name.endswith(".py"):
+            if name.endswith((".py", ".ps1")):
                 try:
                     out[name] = os.path.getmtime(os.path.join(HERE, name))
                 except OSError:

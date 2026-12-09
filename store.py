@@ -214,7 +214,8 @@ def _num(x, default=0.0):
 def new_day(ds):
     return {"date": ds, "total": 0.0, "apps": {}, "hours": [0.0] * 24, "switches": 0,
             "first": None, "last": None, "longest": 0.0, "alerted": [],
-            "happs": [{} for _ in range(24)]}
+            "happs": [{} for _ in range(24)],
+            "sites": {}}  # browser key -> {site: seconds}; sites are host names or "~private"
 
 
 def clean_day(raw, ds):
@@ -245,6 +246,13 @@ def clean_day(raw, ds):
                     v = _num(v)
                     if v > 0:
                         day["happs"][i][str(k)] = v
+    sites = raw.get("sites")
+    if isinstance(sites, dict):
+        for b, per in sites.items():
+            if isinstance(per, dict):
+                clean = dict((str(k), _num(v)) for k, v in per.items() if _num(v) > 0)
+                if clean:
+                    day["sites"][str(b)] = clean
     al = raw.get("alerted")
     if isinstance(al, list):
         day["alerted"] = [str(x) for x in al]
@@ -265,6 +273,9 @@ def default_settings():
         "retention_days": 365,
         "limits": {},
         "ignored": [],  # the user's own; DEFAULT_IGNORED is always added
+        "hidden": [],   # counted in totals, left out of app lists
+        "sites": True,  # websites in browsers (host names only)
+        "show_private": True,  # private windows as their own row (else folded into "Other pages")
         "ignored_user_edited": False,
     }
 
@@ -273,7 +284,8 @@ def merge_settings(raw):
     s = default_settings()
     if not isinstance(raw, dict):
         return s
-    for k in ("fullscreen_active", "paused", "clock24", "island", "alerts", "ignored_user_edited"):
+    for k in ("fullscreen_active", "paused", "clock24", "island", "alerts", "ignored_user_edited",
+              "sites", "show_private"):
         if isinstance(raw.get(k), bool):
             s[k] = raw[k]
     if raw.get("idle_min") in (1, 2, 5, 10, 15, 30):
@@ -294,6 +306,9 @@ def merge_settings(raw):
             v = int(_num(v))
             if v > 0:
                 s["limits"][str(k)] = v
+    hid = raw.get("hidden")
+    if isinstance(hid, list):
+        s["hidden"] = sorted(set(str(x) for x in hid))
     ign = raw.get("ignored")
     if isinstance(ign, list):
         s["ignored"] = sorted(set(str(x).lower() for x in ign) - DEFAULT_IGNORED)
@@ -373,6 +388,8 @@ class Store(object):
             "longest": round(day["longest"], 2),
             "alerted": list(day["alerted"]),
             "happs": [dict((k, round(v, 1)) for k, v in h.items() if v >= 0.05) for h in day["happs"]],
+            "sites": dict((b, dict((k, round(v, 1)) for k, v in per.items() if v >= 0.05))
+                          for b, per in day["sites"].items()),
         }
         self.app.save("day-" + ds, out)
 
@@ -403,6 +420,7 @@ class Store(object):
         for ds, day in self.days.items():
             for k in [k for k in day["apps"] if k in keys]:
                 sec = day["apps"].pop(k)
+                day["sites"].pop(k, None)
                 day["total"] = max(0.0, day["total"] - sec)
                 left = sec
                 for i in range(24):
@@ -538,6 +556,7 @@ class Store(object):
         cats = {}
         hours = [0.0] * 24
         hour_cats = [{} for _ in range(24)]
+        sites = {}
         per_day = []
         days_with = 0
         switches = 0
@@ -554,6 +573,10 @@ class Store(object):
             t = day["total"]
             total += t
             dcats = {}
+            for b, per in day["sites"].items():
+                into = sites.setdefault(b, {})
+                for k, v in per.items():
+                    into[k] = into.get(k, 0.0) + v
             for k, v in day["apps"].items():
                 apps[k] = apps.get(k, 0.0) + v
                 c = self.cat_of(k)
@@ -588,6 +611,7 @@ class Store(object):
             "cats": cats,
             "hours": hours,
             "hour_cats": hour_cats,
+            "sites": sites,
             "per_day": per_day,
             "days_with_data": days_with,
             "switches": switches,
@@ -646,11 +670,15 @@ class Store(object):
         path = os.path.join(folder, "ScreenTime-export-%04d%02d%02d.csv" % (t.year, t.month, t.day))
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.writer(f)
-            w.writerow(["date", "app", "exe", "category", "seconds"])
+            w.writerow(["date", "app", "exe", "category", "website", "seconds"])
             for ds in sorted(self.days.keys()):
                 day = self.days[ds]
                 for k, v in sorted(day["apps"].items(), key=lambda kv: -kv[1]):
                     if v < 0.5:
                         continue
-                    w.writerow([ds, self.name_of(k), k, self.cat_of(k), int(round(v))])
+                    w.writerow([ds, self.name_of(k), k, self.cat_of(k), "", int(round(v))])
+                    for site, sv in sorted(day["sites"].get(k, {}).items(), key=lambda kv: -kv[1]):
+                        if sv >= 0.5:
+                            w.writerow([ds, self.name_of(k), k, self.cat_of(k),
+                                        "Private browsing" if site == "~private" else site, int(round(sv))])
         return path, folder

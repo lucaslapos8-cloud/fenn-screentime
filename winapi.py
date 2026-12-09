@@ -32,6 +32,8 @@ WS_EX_APPWINDOW = 0x00040000
 WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TRANSPARENT = 0x00000020
 DWMWA_CLOAKED = 14
+GA_ROOTOWNER = 3
+GW_OWNER = 4
 SHELL_CLASSES = ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd")
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -68,6 +70,9 @@ _sig(u32.CloseDesktop, [wintypes.HANDLE], wintypes.BOOL)
 _sig(u32.EnumChildWindows, [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM], wintypes.BOOL)
 _sig(u32.IsWindowVisible, [wintypes.HWND], wintypes.BOOL)
 _sig(u32.GetWindowLongPtrW, [wintypes.HWND, ctypes.c_int], ctypes.c_ssize_t)
+_sig(u32.GetAncestor, [wintypes.HWND, wintypes.UINT], wintypes.HWND)
+_sig(u32.GetWindow, [wintypes.HWND, wintypes.UINT], wintypes.HWND)
+_sig(u32.GetWindowTextLengthW, [wintypes.HWND], ctypes.c_int)
 _sig(dwm.DwmGetWindowAttribute, [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD], ctypes.c_long)
 
 # kernel32
@@ -284,21 +289,36 @@ def friendly_name(path, key):
 
 # ------------------------------------------------------------------- state
 
+def root_window(hwnd):
+    """The top-level window that owns hwnd (a dialog or menu belongs to its app's window)."""
+    try:
+        root = u32.GetAncestor(hwnd, GA_ROOTOWNER)
+        return root or hwnd
+    except Exception:
+        return hwnd
+
+
 def is_app_window(hwnd):
-    """False for windows a person isn't looking at or working in: invisible or
-    cloaked windows, click-through overlays (NVIDIA, Game Bar), tool windows,
-    windows that never take focus and tiny ones."""
+    """True only for windows Windows itself would put on the taskbar and in
+    Alt+Tab: visible, not cloaked, not a click-through overlay (NVIDIA, Game
+    Bar, Discord), not a tool window, takes focus, has a title (only its
+    length is checked, never the text) and isn't tiny. Works for any app,
+    with no list of names."""
     try:
         if not u32.IsWindowVisible(hwnd):
             return False
         cloaked = wintypes.DWORD(0)
-        if dwm.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0 \
-                and cloaked.value:
+        if dwm.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0                 and cloaked.value:
             return False
         ex = u32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
         if ex & (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT):
             return False
-        if ex & WS_EX_TOOLWINDOW and not ex & WS_EX_APPWINDOW:
+        if not ex & WS_EX_APPWINDOW:
+            if ex & WS_EX_TOOLWINDOW:
+                return False
+            if u32.GetWindow(hwnd, GW_OWNER):
+                return False
+        if u32.GetWindowTextLengthW(hwnd) <= 0:
             return False
         r = wintypes.RECT()
         if u32.GetWindowRect(hwnd, ctypes.byref(r)) and (r.right - r.left < 120 or r.bottom - r.top < 80):
@@ -313,6 +333,7 @@ def foreground():
     hwnd = u32.GetForegroundWindow()
     if not hwnd:
         return None
+    hwnd = root_window(hwnd)
     if _class_name(hwnd) in SHELL_CLASSES:
         return Fg(hwnd, 0, SHELL_KEY, "", "Desktop", False)
     if not is_app_window(hwnd):
