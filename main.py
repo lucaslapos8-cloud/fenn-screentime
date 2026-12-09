@@ -99,6 +99,8 @@ R.cur_site = None
 R.expanded = set()   # browsers whose websites are open in the lists
 R.cooldown = {}      # app key -> monotonic time before which no new popup opens for it
 R.kills = {}         # app key -> (monotonic time, pids) to force-close if still running
+R.tabclose = {}      # "web:<site>" -> (browser hwnd, give-up time): close that tab when it's in front
+R.forget_armed = 0.0
 R.strict_pending = False
 
 canvases = {}
@@ -244,6 +246,10 @@ def credit(now, dt, stall, key, fg, site=None):
         if site not in per and fg is not None:
             SICONS.request(site, fg.path)
         per[site] = per.get(site, 0.0) + dt
+        if site != sites.PRIVATE:
+            hk = key + "|" + site
+            hs = day["hsites"][time.localtime(now).tm_hour]
+            hs[hk] = hs.get(hk, 0.0) + dt
     if fg is not None:
         info = db.apps.get(key)
         if info is None:
@@ -274,6 +280,8 @@ def credit(now, dt, stall, key, fg, site=None):
         day["longest"] = R.run
     db.mark(R.cur_ds)
     check_alerts(day, key, fg)
+    if site and site != sites.PRIVATE:
+        check_limit(day, "web:" + (db.web_app_of(site) or site), fg, site)
 
 
 def no_credit(dt, stall):
@@ -391,12 +399,12 @@ def show_popup(kind, key, hwnd=0, seconds=None, preview=False):
     name = db.name_of(key) if key else "Example app"
     try:
         POPUP.show(kind, name, accent(), app.dark, hwnd, LIMIT_SECONDS.get(kind, 15) if seconds is None else seconds,
-                   {"key": key, "preview": preview})
+                   {"key": key, "preview": preview, "hwnd": int(hwnd or 0)})
     except Exception:
         log_err("popup")
 
 
-def check_limit(day, key, fg):
+def check_limit(day, key, fg, site=None):
     """Called every counted second: the 5-minute warning, then what the
     limit mode says (a badge, the Ask window, or Strict closing the app)."""
     lim = limit_of(key)
@@ -405,7 +413,7 @@ def check_limit(day, key, fg):
     st = lstate(day, key)
     if st["ignored"]:
         return
-    used = day["apps"].get(key, 0.0)
+    used = db.day_app_seconds(day, key)
     eff = lim * 60 + st["extra"]
     mode = "notify" if protected(key) else S["limit_mode"]
     if not st["warned"] and lim >= 10 and eff - 300 <= used < eff:
@@ -430,6 +438,31 @@ def check_limit(day, key, fg):
     else:
         kind = "save" if S["strict_save"] else "strict"
     show_popup(kind, key, fg.hwnd if fg else 0)
+
+
+def close_tab_later(key, hwnd):
+    """A website's limit: once its browser window is in front again showing
+    that site, close the tab (Ctrl+W). Gives up after 6 seconds."""
+    if hwnd:
+        R.tabclose[key] = (hwnd, time.monotonic() + 6.0)
+
+
+def finish_tab_closes():
+    if not R.tabclose:
+        return
+    fg = winapi.foreground()
+    now = time.monotonic()
+    for key, (hwnd, until) in list(R.tabclose.items()):
+        if now > until:
+            R.tabclose.pop(key, None)
+            continue
+        if fg is None or fg.hwnd != hwnd:
+            continue
+        got = HELPER.latest(hwnd, max_age=3.0)
+        site = got[0] if got and not got[1] else None
+        if site and "web:" + (db.web_app_of(site) or site) == key:
+            winapi.send_ctrl_w()
+            R.tabclose.pop(key, None)
 
 
 def close_app(key, force):
@@ -468,11 +501,15 @@ def on_limit_answer(msg):
             return
         day = db.day(R.cur_ds)
         st = lstate(day, key)
-        used = day["apps"].get(key, 0.0)
+        used = db.day_app_seconds(day, key)
         base = limit_of(key) * 60
         now = time.monotonic()
+        web = key.startswith("web:")
         if answer == "ok":
-            close_app(key, False)
+            if web:
+                close_tab_later(key, info.get("hwnd"))
+            else:
+                close_app(key, False)
             R.cooldown[key] = now + 20
         elif answer == "ignore:more1":
             st["extra"] = max(st["extra"], used + 60 - base)
@@ -482,7 +519,10 @@ def on_limit_answer(msg):
             st["ignored"] = True
         elif answer == "close":
             st["closed"] = True
-            close_app(key, True)
+            if web:
+                close_tab_later(key, info.get("hwnd"))
+            else:
+                close_app(key, True)
             R.cooldown[key] = now + 3
         else:  # closed without an answer
             R.cooldown[key] = now + 30
@@ -843,7 +883,10 @@ def build_stats(w, dates, agg):
 
 
 def app_icon(key, name, size):
-    """The app's own icon (PNG from its exe), or a letter tile in its category colour."""
+    """The app's own icon (PNG from its exe), or a letter tile in its category colour.
+    Web apps and websites use the site's icon."""
+    if key.startswith("web:"):
+        return site_icon(key[4:], size)
     path = ICONS.icon(key)
     if path:
         return fenn.image(path=path, width=size, height=size)
@@ -888,6 +931,8 @@ def site_items(total, per):
     per = dict(per or {})
     if not S["show_private"] and sites.PRIVATE in per:
         per[sites.OTHER] = per.get(sites.OTHER, 0.0) + per.pop(sites.PRIVATE)
+    for site in [k for k in per if k in set(S["hidden_sites"])]:
+        per[sites.OTHER] = per.get(sites.OTHER, 0.0) + per.pop(site)
     rest = total - sum(v for k, v in per.items() if k != sites.OTHER)
     if rest >= 60:
         per[sites.OTHER] = rest
@@ -899,7 +944,8 @@ def site_items(total, per):
 
 
 def site_rows(w, key, total, per, prefix, limit=SITES_SHOWN):
-    """Thin rows under a browser: icon, site, time and a slim bar."""
+    """Thin rows under a browser: icon, site, time and a slim bar. A click opens
+    the site's page; the eye button hides it from this list."""
     out = []
     items = site_items(total, per)
     col = store.CAT_COLOR.get(db.cat_of(key), d.GREY)
@@ -908,17 +954,23 @@ def site_rows(w, key, total, per, prefix, limit=SITES_SHOWN):
         cv = d.Canvas(cw_, 22)
         ttxt = store.fmt_dur(sec)
         right = cw_
-        if site == sites.PRIVATE:
-            cv.label(right, 8, "Hide", size=11, color=d.ACCENT_HI, anchor="end", bold=True)
-            cv.region(right - d.tw("Hide", 11, True) - 8, 0, right, 22, "hidepriv")
-            right -= d.tw("Hide", 11, True) + 12
+        if site != sites.OTHER:
+            cv.glyph(right - 8, 8, "eye-slash", size=13, color="faint")
+            cv.region(right - 20, 0, right + 2, 22, "hidepriv" if site == sites.PRIVATE else "hidesite:" + site)
+            right -= 24
         cv.label(right, 8, ttxt, size=11.5, color="dim", anchor="end")
         name = sites.label(site)
-        cv.label(0, 8, d.fit(name, 12, right - d.tw(ttxt, 11.5) - 12), size=12,
-                 color="dim" if site.startswith("~") else "text")
+        room = right - d.tw(ttxt, 11.5) - 12
+        nm = d.fit(name, 12, room)
+        cv.label(0, 8, nm, size=12, color="dim" if site.startswith("~") else "text")
+        w_app = db.web_app_of(site)
+        if w_app and room - d.tw(nm, 12) - 8 > d.tw("app", 10):
+            cv.label(d.tw(nm, 12) + 8, 9, "app", size=10, color="faint")
         frac = sec / total if total > 0 else 0.0
         cv.rect(0, 17, right, 3, fill=d.STUB, radius=1.5)
         cv.rect(0, 17, max(3.0, right * min(1.0, frac)), 3, fill=d.alpha(col, 0.75), radius=1.5)
+        if not site.startswith("~"):
+            cv.regions.insert(0, (0, 0, right, 22, "app:web:" + (w_app or site)))
         cid = "%s%s|%s" % (prefix, key, site)
         canvases[cid] = cv
         out.append(fenn.row([fenn.spacer(14), site_icon(site, 16), cv.node(id=cid)], gap=5))
@@ -929,7 +981,7 @@ def site_rows(w, key, total, per, prefix, limit=SITES_SHOWN):
     return out
 
 
-def app_row(w, key, sec, maxv, per=None, prefix="row-"):
+def app_row(w, key, sec, maxv, per=None, prefix="row-", raw=None):
     """One app: icon, name, time and a bar; the whole text part opens the app.
     Browsers with websites get an arrow that opens their sites underneath."""
     cid = prefix + key
@@ -950,6 +1002,8 @@ def app_row(w, key, sec, maxv, per=None, prefix="row-"):
     nm = d.fit(name, 13, room, True)
     cv.label(0, 10, nm, size=13, color="text", bold=True)
     cat_room = room - d.tw(nm, 13, True) - 10
+    if key.startswith("web:"):
+        cat += " · web"
     if cat_room >= d.tw(cat, 10) + 4:
         cv.label(d.tw(nm, 13, True) + 10, 11, cat, size=10, color="faint")
     frac = (sec / maxv) if maxv > 0 else 0.0
@@ -965,7 +1019,7 @@ def app_row(w, key, sec, maxv, per=None, prefix="row-"):
     canvases[cid] = cv
     kids = [fenn.row([app_icon(key, name, ICON), cv.node(id=cid)], gap=10, align="center")]
     if open_:
-        kids += site_rows(w, key, sec, per, prefix + "s-")
+        kids += site_rows(w, key, raw if raw else sec, per, prefix + "s-")
     return fenn.card(kids, padding=ROW_PAD, gap=6)
 
 
@@ -990,7 +1044,8 @@ def hidden_note(hidden):
 
 def app_rows(w, apps, agg, limit):
     maxv = apps[0][1] if apps else 0.0
-    return fenn.column([app_row(w, key, sec, maxv, agg["sites"].get(key)) for key, sec in apps[:limit]], gap=6)
+    return fenn.column([app_row(w, key, sec, maxv, agg["sites"].get(key), raw=agg["raw_apps"].get(key))
+                        for key, sec in apps[:limit]], gap=6)
 
 
 def view_overview(w):
@@ -1043,7 +1098,9 @@ def view_app(w):
     tw_ = w - 2 * 12 - 44 - 12 - 4
     hc = d.Canvas(tw_, 44)
     hc.label(0, 12, d.fit(name, 16, tw_, True), size=16, color="text", bold=True)
-    hc.label(0, 33, d.fit("%s \u00b7 %s" % (cat, info.get("path") or key), 11, tw_), size=11, color="dim")
+    web = key.startswith("web:")
+    where = ("Website \u00b7 " + key[4:]) if web else (info.get("path") or key)
+    hc.label(0, 33, d.fit("%s \u00b7 %s" % (cat, where), 11, tw_), size=11, color="dim")
     kids.append(fenn.card([fenn.row([app_icon(key, name, 44), hc.node()], gap=12, align="center")], padding=12))
     # last 14 days
     t = store.today()
@@ -1075,8 +1132,9 @@ def view_app(w):
     # stats
     week_dates = store.period("week", t, S["week_start"])[0]
     all_days = sorted(db.days.keys())
-    with_data = [ds for ds in all_days if db.days[ds]["apps"].get(key, 0.0) > 0]
-    avg = (sum(db.days[ds]["apps"][key] for ds in with_data) / len(with_data)) if with_data else 0.0
+    secs = [db.day_app_seconds(db.days[ds], key) for ds in all_days]
+    with_data = [v for v in secs if v > 0]
+    avg = (sum(with_data) / len(with_data)) if with_data else 0.0
     cards = [("Today", store.fmt_dur(db.app_seconds(key, [store.to_str(t)]))),
              ("This week", store.fmt_dur(db.app_seconds(key, week_dates))),
              ("Daily average", store.fmt_dur(avg))]
@@ -1097,6 +1155,14 @@ def view_app(w):
             kids.append(label_text("Keep this limit"))
             kids.append(fenn.chips("limit_for", ["Until I turn it off", "Today", "7 days", "30 days"],
                                    store.LIMIT_SPANS.index(cur.get("span", "always"))))
+    if web:
+        site = key[4:]
+        kids.append(T("At the limit, Ask and Strict close the site's tab (Ctrl+W in the browser).",
+                      "small", "faint"))
+        kids.append(fenn.toggle("web_app", db.web_app_of(site) == site, "Show as its own app in the lists"))
+        kids.append(fenn.toggle("hide_app", key in set(S["hidden"]), "Hide from lists (still counts in totals)"))
+        kids.append(fenn.toggle("hide_site", site in set(S["hidden_sites"]), "Hide from the browser's website list"))
+        return kids
     kids.append(fenn.toggle("hide_app", key in set(S["hidden"]), "Hide from lists (still counts in totals)"))
     kids.append(fenn.toggle("ignore_app", key in set(S["ignored"]), "Don't count this app"))
     if info.get("path") and sites.browser_kind(info["path"]):
@@ -1105,12 +1171,16 @@ def view_app(w):
         per = agg["sites"].get(key)
         kids.append(section_title("Websites \u00b7 " + plabel))
         if per:
-            kids.append(fenn.card(site_rows(w, key, agg["apps"].get(key, 0.0), per, "d-", limit=30),
+            kids.append(fenn.card(site_rows(w, key, agg["raw_apps"].get(key, 0.0), per, "d-", limit=30),
                                   padding=ROW_PAD, gap=6))
         elif not S["sites"]:
             kids.append(T("Website tracking is off (Settings).", "small", "dim"))
         else:
             kids.append(T("No websites recorded in this period yet.", "small", "dim"))
+    if not protected(key):
+        armed = R.forget_armed and time.monotonic() <= R.forget_armed
+        kids.append(fenn.button("forget", label="Click again to delete its history" if armed
+                                else "Delete this app's history", icon="warning" if armed else "trash"))
     return kids
 
 
@@ -1277,7 +1347,15 @@ def view_settings(w):
              text_block("Only the site's name is kept (youtube.com), never the full address or the page. "
                         "Private and incognito windows count as \"Private browsing\" with no sites. "
                         "Site icons come from your browser's own cache on this PC.", w),
-             fenn.divider(),
+             label_text("Hidden websites")]
+    hs = sorted(S["hidden_sites"])
+    if hs:
+        for site in hs:
+            kids.append(fenn.row([fenn.button("unhidesite:" + site, icon="eye", tooltip="Show in website lists again"),
+                                  T(d.fit(site, 12, w - 70), "small")], gap=8))
+    else:
+        kids.append(T("None. Use the eye button on a website in a browser's list.", "small", "dim"))
+    kids += [fenn.divider(),
              section_title("Hidden apps")]
     hidden = sorted(S["hidden"])
     if hidden:
@@ -1372,7 +1450,7 @@ def tile_view():
                          fenn.column([T("Paused", "body", None, True), T("Screen Time", "small", "dim")], gap=0)],
                         gap=6, align="center")
     big = store.fmt_compact(total)
-    today_apps = [(k, v) for k, v in db.day(R.cur_ds)["apps"].items() if k not in set(S["hidden"])]
+    today_apps = [(k, v) for k, v in db.day_apps(db.day(R.cur_ds)).items() if k not in set(S["hidden"])]
     key = max(today_apps, key=lambda kv: kv[1])[0] if today_apps else None
     if size == "small":
         return fenn.column([tile_lead(total, 22), T(big, "small", None, True)], gap=2, align="center",
@@ -1488,6 +1566,10 @@ def do_action(act):
             R.expanded.discard(k)
         else:
             R.expanded.add(k)
+    elif act.startswith("hidesite:"):
+        S["hidden_sites"] = sorted(set(S["hidden_sites"]) | set([act[9:]]))
+        db.save_settings()
+        set_notice("%s is hidden from browser lists. Show it again in Settings." % act[9:])
     elif act == "hidepriv":
         S["show_private"] = False
         db.save_settings()
@@ -1570,6 +1652,32 @@ def handle(eid, kind, value):
             cur.discard(R.app_key)
         S["hidden"] = sorted(cur)
         db.save_settings()
+    elif eid == "web_app" and R.app_key and R.app_key.startswith("web:"):
+        S["web_apps"][R.app_key[4:]] = bool(value)
+        db.save_settings()
+    elif eid == "hide_site" and R.app_key and R.app_key.startswith("web:"):
+        cur = set(S["hidden_sites"])
+        if value:
+            cur.add(R.app_key[4:])
+        else:
+            cur.discard(R.app_key[4:])
+        S["hidden_sites"] = sorted(cur)
+        db.save_settings()
+    elif eid.startswith("unhidesite:"):
+        S["hidden_sites"] = sorted(set(S["hidden_sites"]) - set([eid[11:]]))
+        db.save_settings()
+    elif eid == "forget" and R.app_key and not R.app_key.startswith("web:"):
+        if R.forget_armed and time.monotonic() <= R.forget_armed:
+            k = R.app_key
+            R.forget_armed = 0.0
+            db.purge(set([k]))
+            S["limits"].pop(k, None)
+            S["hidden"] = [x for x in S["hidden"] if x != k]
+            db.save_settings()
+            R.view, R.app_key = "apps", None
+            set_notice("Its history is deleted.")
+        else:
+            R.forget_armed = time.monotonic() + 5.0
     elif eid in ("sites", "show_private"):
         S[eid] = bool(value)
         db.save_settings()
@@ -1722,6 +1830,7 @@ def tick():
         if R.notice and now > R.notice_until:
             R.notice = ""
         finish_kills()
+        finish_tab_closes()
         if now - R.last_flush >= 30.0:
             db.flush()
             R.last_flush = now

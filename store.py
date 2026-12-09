@@ -15,6 +15,7 @@ CATEGORIES = [
     ("Productivity", "#0A84FF"),
     ("Browsing", "#64D2FF"),
     ("Communication", "#30D158"),
+    ("Social", "#FFD60A"),
     ("Entertainment", "#FF375F"),
     ("Games", "#FF9F0A"),
     ("Development", "#5E5CE6"),
@@ -37,6 +38,47 @@ DEFAULT_IGNORED = {
     "powertoys.quickaccess.exe", "powertoys.peek.ui.exe", "powertoys.powerlauncher.exe",
     "overwolf.exe", "msedgewebview2.exe",
 }
+
+# Websites that are apps in their own right: in the lists they get their own
+# row ("web:youtube.com"), taken out of the browser's time so nothing counts
+# twice. Subdomains count too (studio.youtube.com is YouTube).
+WEB_APPS = {
+    "youtube.com": ("YouTube", "Entertainment"), "youtu.be": ("YouTube", "Entertainment"),
+    "netflix.com": ("Netflix", "Entertainment"), "twitch.tv": ("Twitch", "Entertainment"),
+    "kick.com": ("Kick", "Entertainment"), "primevideo.com": ("Prime Video", "Entertainment"),
+    "disneyplus.com": ("Disney+", "Entertainment"), "max.com": ("Max", "Entertainment"),
+    "hbomax.com": ("Max", "Entertainment"), "open.spotify.com": ("Spotify", "Entertainment"),
+    "soundcloud.com": ("SoundCloud", "Entertainment"), "9gag.com": ("9GAG", "Entertainment"),
+    "instagram.com": ("Instagram", "Social"), "facebook.com": ("Facebook", "Social"),
+    "x.com": ("X", "Social"), "twitter.com": ("X", "Social"), "tiktok.com": ("TikTok", "Social"),
+    "reddit.com": ("Reddit", "Social"), "linkedin.com": ("LinkedIn", "Social"),
+    "pinterest.com": ("Pinterest", "Social"), "snapchat.com": ("Snapchat", "Social"),
+    "threads.net": ("Threads", "Social"), "threads.com": ("Threads", "Social"),
+    "bsky.app": ("Bluesky", "Social"), "tumblr.com": ("Tumblr", "Social"),
+    "web.whatsapp.com": ("WhatsApp", "Communication"), "messenger.com": ("Messenger", "Communication"),
+    "discord.com": ("Discord", "Communication"), "web.telegram.org": ("Telegram", "Communication"),
+    "mail.google.com": ("Gmail", "Communication"), "outlook.live.com": ("Outlook", "Communication"),
+    "outlook.office.com": ("Outlook", "Communication"), "teams.microsoft.com": ("Teams", "Communication"),
+    "chatgpt.com": ("ChatGPT", "Productivity"), "claude.ai": ("Claude", "Productivity"),
+    "gemini.google.com": ("Gemini", "Productivity"), "docs.google.com": ("Google Docs", "Productivity"),
+    "notion.so": ("Notion", "Productivity"), "figma.com": ("Figma", "Creative"),
+    "canva.com": ("Canva", "Creative"), "github.com": ("GitHub", "Development"),
+}
+
+
+def known_web_app(site):
+    """The WEB_APPS site this host belongs to ("studio.youtube.com" -> "youtube.com"), or None."""
+    if not site or site.startswith("~"):
+        return None
+    if site in WEB_APPS:
+        return site
+    parts = site.split(".")
+    for i in range(1, len(parts) - 1):
+        cand = ".".join(parts[i:])
+        if cand in WEB_APPS:
+            return cand
+    return None
+
 
 DEFAULT_CATS = {}
 for _cat, _keys in (
@@ -227,7 +269,8 @@ def new_day(ds):
             "first": None, "last": None, "longest": 0.0, "alerted": [],
             "happs": [{} for _ in range(24)],
             "sites": {},  # browser key -> {site: seconds}; sites are host names or "~private"
-            "lstate": {}}  # app key -> {"extra": s, "ignored", "warned", "closed"} for today's limit
+            "lstate": {},  # app key -> {"extra": s, "ignored", "warned", "closed"} for today's limit
+            "hsites": [{} for _ in range(24)]}  # per hour: {"browser key|site": seconds}
 
 
 def clean_day(raw, ds):
@@ -265,6 +308,13 @@ def clean_day(raw, ds):
                 clean = dict((str(k), _num(v)) for k, v in per.items() if _num(v) > 0)
                 if clean:
                     day["sites"][str(b)] = clean
+    hs = raw.get("hsites")
+    if isinstance(hs, list):
+        for i in range(min(24, len(hs))):
+            if isinstance(hs[i], dict):
+                for k, v in hs[i].items():
+                    if _num(v) > 0 and "|" in str(k):
+                        day["hsites"][i][str(k)] = _num(v)
     ls = raw.get("lstate")
     if isinstance(ls, dict):
         for k, v in ls.items():
@@ -293,6 +343,8 @@ def default_settings():
         "limits": {},
         "ignored": [],  # the user's own; DEFAULT_IGNORED is always added
         "hidden": [],   # counted in totals, left out of app lists
+        "hidden_sites": [],  # left out of browsers' website lists (their web-app row stays)
+        "web_apps": {},      # site -> True/False: shown as its own app or not (else WEB_APPS decides)
         "sites": True,  # websites in browsers (host names only)
         "limit_mode": "notify",  # notify | ask | strict: what happens when an app reaches its limit
         "strict_save": True,     # Strict: 30 s to save first, then once 15 s more
@@ -335,6 +387,12 @@ def merge_settings(raw):
                 s["limits"][str(k)] = {"min": m, "span": span, "until": until}
     if raw.get("limit_mode") in ("notify", "ask", "strict"):
         s["limit_mode"] = raw["limit_mode"]
+    hs = raw.get("hidden_sites")
+    if isinstance(hs, list):
+        s["hidden_sites"] = sorted(set(str(x) for x in hs))
+    wa = raw.get("web_apps")
+    if isinstance(wa, dict):
+        s["web_apps"] = dict((str(k), bool(v)) for k, v in wa.items() if isinstance(v, bool))
     hid = raw.get("hidden")
     if isinstance(hid, list):
         s["hidden"] = sorted(set(str(x) for x in hid))
@@ -420,6 +478,7 @@ class Store(object):
             "sites": dict((b, dict((k, round(v, 1)) for k, v in per.items() if v >= 0.05))
                           for b, per in day["sites"].items()),
             "lstate": day["lstate"],
+            "hsites": [dict((k, round(v, 1)) for k, v in h.items() if v >= 0.05) for h in day["hsites"]],
         }
         self.app.save("day-" + ds, out)
 
@@ -513,6 +572,9 @@ class Store(object):
         info = self.apps.get(key)
         if info and info.get("name"):
             return info["name"]
+        if key.startswith("web:"):
+            site = key[4:]
+            return WEB_APPS[site][0] if site in WEB_APPS else site
         if not key or key == "unknown":
             return "Unknown app"
         stem = key[:-4] if key.endswith(".exe") else key
@@ -522,6 +584,9 @@ class Store(object):
         info = self.apps.get(key)
         if info and info.get("cat") in CAT_COLOR:
             return info["cat"]
+        if key.startswith("web:"):
+            site = key[4:]
+            return WEB_APPS[site][1] if site in WEB_APPS else "Browsing"
         return DEFAULT_CATS.get(key, "Other")
 
     def add_app(self, key, name, path, now):
@@ -570,15 +635,49 @@ class Store(object):
         for ds in dates:
             day = self.days.get(ds)
             if day:
-                tot += day["apps"].get(key, 0.0)
+                tot += self.day_app_seconds(day, key)
         return tot
 
     def app_series(self, key, dates):
         out = []
         for ds in dates:
             day = self.days.get(ds)
-            out.append(day["apps"].get(key, 0.0) if day else 0.0)
+            out.append(self.day_app_seconds(day, key) if day else 0.0)
         return out
+
+    def web_app_of(self, site):
+        """The site a website counts as an app under ("web:" + it), or None."""
+        if not site or site.startswith("~"):
+            return None
+        base = known_web_app(site)
+        cand = base or site
+        ov = self.settings.get("web_apps", {}).get(cand)
+        if ov is True:
+            return cand
+        if ov is False:
+            return None
+        return base
+
+    def day_apps(self, day):
+        """The day's time per app, with web apps as their own apps and their
+        time taken out of the browsers they ran in."""
+        out = dict(day["apps"])
+        for b, per in day["sites"].items():
+            for site, v in per.items():
+                w = self.web_app_of(site)
+                if w:
+                    out["web:" + w] = out.get("web:" + w, 0.0) + v
+                    out[b] = out.get(b, 0.0) - v
+        return dict((k, v) for k, v in out.items() if v >= 0.5)
+
+    def day_app_seconds(self, day, key):
+        """Seconds for an app on a day, as the lists show it. "web:<site>" works
+        for any site: a web app, or a plain website (its page and limit)."""
+        if not key.startswith("web:"):
+            return self.day_apps(day).get(key, 0.0)
+        w = key[4:]
+        return sum(v for per in day["sites"].values() for site, v in per.items()
+                   if (self.web_app_of(site) or site) == w)
 
     def aggregate(self, dates):
         total = 0.0
@@ -587,6 +686,7 @@ class Store(object):
         hours = [0.0] * 24
         hour_cats = [{} for _ in range(24)]
         sites = {}
+        raw_apps = {}  # browsers with their web apps' time still in
         per_day = []
         days_with = 0
         switches = 0
@@ -608,6 +708,8 @@ class Store(object):
                 for k, v in per.items():
                     into[k] = into.get(k, 0.0) + v
             for k, v in day["apps"].items():
+                raw_apps[k] = raw_apps.get(k, 0.0) + v
+            for k, v in self.day_apps(day).items():
                 apps[k] = apps.get(k, 0.0) + v
                 c = self.cat_of(k)
                 dcats[c] = dcats.get(c, 0.0) + v
@@ -621,6 +723,14 @@ class Store(object):
                     known += v
                 if day["hours"][i] - known > 1.0:  # days saved before per-hour apps existed
                     hour_cats[i]["Other"] = hour_cats[i].get("Other", 0.0) + day["hours"][i] - known
+                for bk, v in day["hsites"][i].items():  # web-app minutes move to the web app's category
+                    b, _, site = bk.partition("|")
+                    w = self.web_app_of(site)
+                    if w:
+                        cb, cw = self.cat_of(b), self.cat_of("web:" + w)
+                        if cb != cw:
+                            hour_cats[i][cb] = max(0.0, hour_cats[i].get(cb, 0.0) - v)
+                            hour_cats[i][cw] = hour_cats[i].get(cw, 0.0) + v
             per_day.append((ds, t, dcats))
             switches += day["switches"]
             if day["longest"] > longest:
@@ -642,6 +752,7 @@ class Store(object):
             "hours": hours,
             "hour_cats": hour_cats,
             "sites": sites,
+            "raw_apps": raw_apps,
             "per_day": per_day,
             "days_with_data": days_with,
             "switches": switches,

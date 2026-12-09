@@ -32,12 +32,22 @@ your most used apps with their own icons, a daily goal and per-app limits.
 - **Apps:** every app you used in the period with its icon, time and
   category. Click one for its last 14 days, today, this week and its daily
   average; change its category (history follows), set a daily limit, hide
-  it from the lists (it still counts in your totals) or stop counting it.
+  it from the lists (it still counts in your totals), stop counting it, or
+  delete its history.
 - **Websites:** browsers get an arrow in the lists that opens the sites you
   spent the time on, each with its icon: YouTube 24 m, CNN 10 m, and
   "Other pages" for new tabs and settings. A browser's page lists every site
   for the period. Private and incognito windows count as one **Private
-  browsing** row with no sites, which you can hide.
+  browsing** row with no sites. The eye button hides a site (or Private
+  browsing) from the list; Settings shows them again.
+- **Web apps:** YouTube, Instagram, Facebook, X, TikTok, Reddit, Netflix,
+  Twitch, WhatsApp Web, ChatGPT and about 30 more are listed as apps of
+  their own (marked "web"), wherever you use them. Their time comes out of
+  the browser's row, so nothing counts twice; the browser's website list
+  still shows them. Any site can be made an app (or not) on its page.
+- **Website pages:** click a site for its last 14 days, category, a daily
+  limit, and the hide options. At a site's limit, Ask and Strict close the
+  site's tab (Ctrl+W in that browser window).
 - **Limits:** a daily goal (1 to 8 hours) and per-app daily limits (15 min
   to 4 h) with progress bars. A limit stays until you turn it off, or for
   today, 7 or 30 days. Five minutes before a limit, a small "5 minutes
@@ -100,6 +110,8 @@ Downloads) · **Delete all data** (click twice).
 - Over some exclusive-fullscreen games the popup may only show after Alt+Tab.
 - Apps that hide in the tray when their window closes (Discord, Steam) stay
   in the tray in Ask mode; Strict ends them.
+- Website limits close the tab when its window is in front again after the
+  popup; if you switch away first, the popup comes back next time.
 
 - Screen Time only counts while Fenn is running. Time before Fenn starts,
   or after it is closed, is not recorded.
@@ -191,6 +203,8 @@ Nook contributors).
 - First release: day, week and month graphs by category, app icons, app
   details, daily goal and app limits, CSV export.
 - Websites in browsers with site icons, private browsing as its own row.
+- Web apps (YouTube, Instagram, ...) as their own apps; website pages with
+  limits that close the tab; hide sites from browser lists; a Social category.
 - Hide apps from the lists while still counting them.
 - App limits that last until you turn them off, or for today, 7 or 30 days;
   Notify, Ask and Strict modes with the Time Limit window; a 5-minute warning.

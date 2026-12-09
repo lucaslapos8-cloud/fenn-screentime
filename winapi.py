@@ -492,6 +492,20 @@ def kill(pids):
     return killed, refused
 
 
+_sig(u32.keybd_event, [ctypes.c_ubyte, ctypes.c_ubyte, wintypes.DWORD, ctypes.c_void_p], None)
+
+
+def send_ctrl_w():
+    """Ctrl+W to the window in front: closes the browser tab it shows."""
+    up = 0x0002  # KEYEVENTF_KEYUP
+    for vk in (0x10, 0x12):  # let go of Shift and Alt if they're held
+        u32.keybd_event(vk, 0, up, None)
+    u32.keybd_event(0x11, 0, 0, None)
+    u32.keybd_event(0x57, 0, 0, None)
+    u32.keybd_event(0x57, 0, up, None)
+    u32.keybd_event(0x11, 0, up, None)
+
+
 if __name__ == "__main__":
     # Quick detection check: run `python winapi.py`, switch windows, stop with Ctrl+C.
     try:
