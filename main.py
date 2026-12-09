@@ -94,7 +94,7 @@ R.gap = 0.0
 R.cur_ds = store.today_str()
 R.alerts = []
 R.glyph_until = 0.0
-R.badge = None
+R.badge = "?"  # unknown: the first update always sends the badge state (clears an old one)
 R.err_seen = {}
 R.stamp = {}
 R.last_site = None
@@ -646,7 +646,6 @@ def fire_alert(text):
         return
     R.alerts.append(text)
     del R.alerts[:-5]
-    R.glyph_until = time.monotonic() + 600.0
     update_badge()
     try:
         app.show()
@@ -655,8 +654,6 @@ def fire_alert(text):
 
 
 def desired_badge():
-    if time.monotonic() < R.glyph_until:
-        return ("glyph", "warning")
     goal = S["goal_min"]
     if S["island"] and goal > 0 and R.state == "active":
         p = min(1.0, db.day_total(R.cur_ds) / (goal * 60.0))
@@ -1404,7 +1401,7 @@ def view_limits(w):
 
 
 MODE_TEXT = {
-    "notify": "A badge on Fenn's island, and this page opens. Nothing is closed.",
+    "notify": "Screen Time opens in Fenn's notch to tell you. Nothing is closed.",
     "ask": "A Time Limit window: OK closes the app the normal way (it can still ask to save), or ignore the "
            "limit for one minute, 15 minutes or the rest of the day.",
     "strict": "The app closes and stays closed until midnight; opening it again closes it again. Anything "

@@ -58,7 +58,7 @@ your most used apps with their own icons, a daily goal and per-app limits.
   app's totals). Five minutes before a limit, a small "5 minutes
   left" pill appears at the top of the screen. At the limit, one of three
   modes (Limits page):
-  - **Notify:** a warning badge on Fenn's island and the Limits page opens.
+  - **Notify:** Screen Time opens in Fenn's notch with the Limits page.
   - **Ask:** a "Time Limit" window like on iPhone. **OK** closes the app the
     normal way (it can still ask you to save); **Ignore Limit** offers *One
     More Minute*, *Remind Me in 15 Minutes* and *Ignore Limit for Today*.
