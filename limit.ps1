@@ -38,6 +38,7 @@ Add-Type -Namespace ST -Name Win -MemberDefinition @"
 [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
 [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
 [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+[DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT r, int size);
 [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
 [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr h);
 [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
@@ -53,7 +54,7 @@ catch { try { [void][ST.Win]::SetProcessDPIAware() } catch { } }
 $dark = $Theme -ne "light"
 $C = @{
     ACCENT = $Accent
-    TINT   = $(if ($dark) { "#B01C1C1E" } else { "#B8F4F4F7" })   # see-through over the blurred backdrop
+    TINT   = $(if ($dark) { "#C71C1C1E" } else { "#D1F4F4F7" })   # ~78% / 82%: frosted, a little see-through
     RIM    = $(if ($dark) { "#26FFFFFF" } else { "#40FFFFFF" })
     TEXT   = $(if ($dark) { "#FFFFFF" } else { "#1C1C1E" })
     DIM    = $(if ($dark) { "#B0FFFFFF" } else { "#A01C1C1E" })
@@ -71,7 +72,11 @@ function Get-Target {
     $hw = [IntPtr]$Hwnd
     if (-not [ST.Win]::IsWindowVisible($hw) -or [ST.Win]::IsIconic($hw)) { return $null }
     $r = New-Object ST.Win+RECT
-    if (-not [ST.Win]::GetWindowRect($hw, [ref]$r)) { return $null }
+    # DWMWA_EXTENDED_FRAME_BOUNDS: the frame you see. GetWindowRect also counts
+    # the invisible 7-8 px resize border most (not all) windows have.
+    if ([ST.Win]::DwmGetWindowAttribute($hw, 9, [ref]$r, 16) -ne 0) {
+        if (-not [ST.Win]::GetWindowRect($hw, [ref]$r)) { return $null }
+    }
     if ($r.R - $r.L -lt 200 -or $r.B - $r.T -lt 160) { return $null }
     return New-Object System.Drawing.Rectangle($r.L, $r.T, ($r.R - $r.L), ($r.B - $r.T))
 }
@@ -90,7 +95,22 @@ function Get-Backdrop([int]$div = 8) {
         $g = [System.Drawing.Graphics]::FromImage($bmp)
         $g.CopyFromScreen($tgt.X, $tgt.Y, 0, 0, $bmp.Size)
         $g.Dispose()
-        $small = New-Object System.Drawing.Bitmap($bmp, [math]::Max(1, [int]($tgt.Width / $div)), [math]::Max(1, [int]($tgt.Height / $div)))
+        # shrink (a cheap, strong blur) and lift the colours ~70% like macOS vibrancy
+        $sw = [math]::Max(1, [int]($tgt.Width / $div)); $sh = [math]::Max(1, [int]($tgt.Height / $div))
+        $small = New-Object System.Drawing.Bitmap($sw, $sh)
+        $g2 = [System.Drawing.Graphics]::FromImage($small)
+        $g2.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBilinear
+        $sat = 1.7; $lr = 0.3086 * (1 - $sat); $lg = 0.6094 * (1 - $sat); $lb = 0.0820 * (1 - $sat)
+        $cm = New-Object System.Drawing.Imaging.ColorMatrix
+        $cm.Matrix00 = $lr + $sat; $cm.Matrix01 = $lr; $cm.Matrix02 = $lr
+        $cm.Matrix10 = $lg; $cm.Matrix11 = $lg + $sat; $cm.Matrix12 = $lg
+        $cm.Matrix20 = $lb; $cm.Matrix21 = $lb; $cm.Matrix22 = $lb + $sat
+        $cm.Matrix33 = 1; $cm.Matrix44 = 1
+        $ia = New-Object System.Drawing.Imaging.ImageAttributes
+        $ia.SetColorMatrix($cm)
+        $g2.DrawImage($bmp, (New-Object System.Drawing.Rectangle(0, 0, $sw, $sh)), 0, 0, $bmp.Width, $bmp.Height,
+            [System.Drawing.GraphicsUnit]::Pixel, $ia)
+        $g2.Dispose(); $ia.Dispose()
         $bmp.Dispose()
         $hb = $small.GetHbitmap()
         $src = [System.Windows.Interop.Imaging]::CreateBitmapSourceFromHBitmap($hb, [IntPtr]::Zero, [System.Windows.Int32Rect]::Empty,
@@ -101,8 +121,8 @@ function Get-Backdrop([int]$div = 8) {
         return $src
     } catch { return $null }
 }
-$shot = Get-Backdrop
-$haze = Get-Backdrop 16   # even softer, for the whole window behind the card
+$shot = Get-Backdrop 12
+$haze = Get-Backdrop 20   # even softer, for the whole window behind the card
 
 $xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -174,11 +194,11 @@ $xaml = @"
   </Window.Resources>
   <Grid x:Name="Root">
     <Image x:Name="WinBlur" Stretch="Fill" Opacity="0" RenderOptions.BitmapScalingMode="Linear" IsHitTestVisible="False">
-      <Image.Effect><BlurEffect Radius="24" KernelType="Gaussian"/></Image.Effect>
+      <Image.Effect><BlurEffect Radius="34" KernelType="Gaussian"/></Image.Effect>
     </Image>
     <Rectangle x:Name="Dim" Fill="{VEIL}" RadiusX="9" RadiusY="9" Opacity="0"/>
     <Image x:Name="Backdrop" Stretch="Fill" Opacity="0" RenderOptions.BitmapScalingMode="Linear" IsHitTestVisible="False">
-      <Image.Effect><BlurEffect Radius="14" KernelType="Gaussian"/></Image.Effect>
+      <Image.Effect><BlurEffect Radius="24" KernelType="Gaussian"/></Image.Effect>
     </Image>
     <Border x:Name="Card" Width="304" CornerRadius="26" Background="{TINT}" BorderBrush="{RIM}" BorderThickness="1"
             Padding="22,26,22,18" HorizontalAlignment="Left" VerticalAlignment="Top" RenderTransformOrigin="0.5,0.5" Opacity="0">
@@ -541,7 +561,7 @@ function Refresh-Glass {
     $t.add_Tick({
         param($sender, $e)
         $sender.Stop()
-        $s1 = Get-Backdrop 8; $s2 = Get-Backdrop 16
+        $s1 = Get-Backdrop 12; $s2 = Get-Backdrop 20
         if ($s1) { $Backdrop.Source = $s1 }
         if ($s2) { $WinBlur.Source = $s2 }
         $hh = (New-Object System.Windows.Interop.WindowInteropHelper($win)).Handle
