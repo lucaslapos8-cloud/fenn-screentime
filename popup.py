@@ -47,7 +47,8 @@ class Popup(object):
         args = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-STA",
                 "-File", os.path.join(HERE, "limit.ps1"),
                 "-Kind", kind, "-App", app_name.replace('"', "'"), "-Accent", accent,
-                "-Theme", "dark" if dark else "light", "-Hwnd", str(int(hwnd or 0)), "-Seconds", str(int(seconds))]
+                "-Theme", "dark" if dark else "light", "-Hwnd", str(int(hwnd or 0)), "-Seconds", str(int(seconds)),
+                "-Parent", str(os.getpid())]  # it closes itself once this plugin process is gone
         if page:
             args.append("-Page")
         proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

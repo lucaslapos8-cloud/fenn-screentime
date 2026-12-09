@@ -2029,6 +2029,7 @@ def reload_check():
         db.flush()
         db.save_settings()
         db.save_apps()
+        POPUP.close()  # the new copy shows its own popups
         app.stop()
     except Exception:
         log_err("reload")

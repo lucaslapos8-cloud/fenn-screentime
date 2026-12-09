@@ -27,7 +27,8 @@ param(
     [int]$Seconds = 15,
     [string]$Render = "",
     [string]$Phase = "",
-    [switch]$Page
+    [switch]$Page,
+    [int]$Parent = 0           # the plugin process: when it's gone (reload, crash, Fenn quit), so is the popup
 )
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -72,6 +73,11 @@ public static RECT PageRect(IntPtr top) {
 # must happen before WPF or Windows Forms look at the screen.
 try { if (-not [ST.Win]::SetProcessDpiAwarenessContext([IntPtr](-4))) { [void][ST.Win]::SetProcessDPIAware() } }
 catch { try { [void][ST.Win]::SetProcessDPIAware() } catch { } }
+
+$script:parentProc = $null
+if ($Parent) {
+    try { $script:parentProc = [System.Diagnostics.Process]::GetProcessById($Parent) } catch { exit }
+}
 
 $dark = $Theme -ne "light"
 $C = @{
@@ -686,6 +692,9 @@ function Refresh-Glass {
 $follow = New-Object System.Windows.Threading.DispatcherTimer
 $follow.Interval = [TimeSpan]::FromMilliseconds(100)
 $follow.add_Tick({
+    if ($script:parentProc -and $script:parentProc.HasExited) {   # nobody would read the answer
+        $script:answered = $true; $win.Close(); return
+    }
     if ($preview -or $script:answered) { return }
     if (-not [ST.Win]::IsWindow([IntPtr]$Hwnd)) { $win.Close(); return }   # the app closed: nothing left to ask
     $now = Get-Target
