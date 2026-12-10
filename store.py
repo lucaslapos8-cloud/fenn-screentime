@@ -370,6 +370,7 @@ def default_settings():
         "strict_save": True,     # Strict: 30 s to save first, then once 15 s more
         "strict_ok": False,      # the user confirmed Strict's warning once
         "show_private": True,  # private windows as their own row (else folded into "Other pages")
+        "popup_style": "glass",  # glass | solid: the limit window's card (the blurred app behind stays)
         "ignored_user_edited": False,
     }
 
@@ -389,6 +390,8 @@ def merge_settings(raw):
         s["goal_min"] = gm
     if raw.get("week_start") in (0, 6):
         s["week_start"] = raw["week_start"]
+    if raw.get("popup_style") in ("glass", "solid"):
+        s["popup_style"] = raw["popup_style"]
     rd = raw.get("retention_days")
     if isinstance(rd, int) and not isinstance(rd, bool) and rd >= 0:
         s["retention_days"] = rd

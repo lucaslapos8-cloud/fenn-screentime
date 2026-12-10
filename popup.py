@@ -158,8 +158,9 @@ class Shield(object):
             for sid, (kind, info) in left.items():
                 self.on_answer(sid, kind, "exit", info, False)
 
-    def show(self, kind, app_name, accent, dark, hwnd, seconds, info, page):
-        """The popup's id, or None when the shield can't take it now."""
+    def show(self, kind, app_name, accent, theme, hwnd, seconds, info, page):
+        """The popup's id, or None when the shield can't take it now.
+        theme: dark | light, plus "-solid" for a filled card instead of glass."""
         if not self.usable():
             return None
         with self.lock:
@@ -167,7 +168,7 @@ class Shield(object):
             self.next_id += 1
             self.pending[sid] = (kind, info)
         line = "show|%d|%s|%s|%s|%d|%d|%d|%s\n" % (
-            sid, kind, accent, "dark" if dark else "light", int(hwnd or 0), int(seconds), 1 if page else 0,
+            sid, kind, accent, theme, int(hwnd or 0), int(seconds), 1 if page else 0,
             base64.b64encode(app_name.encode("utf-8")).decode("ascii"))
         try:
             self.proc.stdin.write(line)
@@ -297,18 +298,18 @@ class Popup(object):
         proc.stdin.flush()
         proc.stdin.close()
 
-    def show(self, kind, app_name, accent, dark, hwnd=0, seconds=15, info=None, page=False):
+    def show(self, kind, app_name, accent, theme, hwnd=0, seconds=15, info=None, page=False):
         """kind: ask | strict | save | again | toast. Toasts don't count as popups.
         page: a website's limit, so only the page is covered (tabs stay usable)."""
         if self.shield is not None:
-            sid = self.shield.show(kind, app_name, accent, dark, hwnd, seconds, info, page)
+            sid = self.shield.show(kind, app_name, accent, theme, hwnd, seconds, info, page)
             if sid is not None:
                 if kind != "toast":
                     with self.lock:
                         self.open[("shield", sid)] = (info or {}, time.monotonic())
                 return
         order = base64.b64encode(json.dumps({
-            "kind": kind, "app": app_name, "accent": accent, "theme": "dark" if dark else "light",
+            "kind": kind, "app": app_name, "accent": accent, "theme": theme,
             "hwnd": int(hwnd or 0), "seconds": int(seconds), "page": bool(page)}).encode("utf-8")).decode("ascii")
         proc, self.spare = self.spare, None
         self.spare_after = time.monotonic() + 1.5

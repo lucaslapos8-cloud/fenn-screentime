@@ -5,7 +5,7 @@
 // the same in PowerShell and is the fallback when this can't be built.
 //
 // Talks line by line:
-//   in:  show|<id>|<kind>|<accent>|<theme>|<hwnd>|<seconds>|<page 0/1>|<base64 utf-8 app name>
+//   in:  show|<id>|<kind>|<accent>|<theme: dark|light, +"-solid">|<hwnd>|<seconds>|<page 0/1>|<base64 utf-8 app name>
 //        close|<id> (at once)   end|<id> (fades out)   rearm|<id>|<kind>|<seconds>   quit
 //   out: ready             a|<id>|<answer>             h|<id>|<answer>
 // A website's popup doesn't go away on OK (or Strict closing the tab): it
@@ -318,7 +318,7 @@ static class Gpu {
 class Popup {
     public int Id;
     public string Kind, App, Accent;
-    public bool Dark, Page, Preview;
+    public bool Dark, Solid, Page, Preview;   // Solid: a filled card, not glass (the blur behind stays)
     public IntPtr Hwnd;
     public uint Pid;
     public int Seconds;
@@ -538,14 +538,14 @@ class Popup {
     Window Make(bool glass) {
         var colors = new Dictionary<string, string>();
         colors["ACCENT"] = Accent;
-        colors["TINT"] = Dark ? "#C71C1C1E" : "#D1F4F4F7";
-        colors["RIM"] = Dark ? "#26FFFFFF" : "#40FFFFFF";
+        colors["TINT"] = Solid ? (Dark ? "#FF2C2C2E" : "#FFF9F9FB") : (Dark ? "#C71C1C1E" : "#D1F4F4F7");
+        colors["RIM"] = Solid ? (Dark ? "#1FFFFFFF" : "#14000000") : (Dark ? "#26FFFFFF" : "#40FFFFFF");
         colors["TEXT"] = Dark ? "#FFFFFF" : "#1C1C1E";
         colors["DIM"] = Dark ? "#B0FFFFFF" : "#A01C1C1E";
-        colors["ROW"] = Dark ? "#40767680" : "#33767680";
+        colors["ROW"] = Solid ? (Dark ? "#FF3A3A3C" : "#FFE9E9EE") : (Dark ? "#40767680" : "#33767680");
         colors["SEP"] = Dark ? "#30FFFFFF" : "#22000000";
         colors["HOVER"] = Dark ? "#18FFFFFF" : "#10000000";
-        colors["SAND"] = Dark ? "#1C1C1E" : "#FFFFFF";
+        colors["SAND"] = Solid ? (Dark ? "#2C2C2E" : "#F9F9FB") : (Dark ? "#1C1C1E" : "#FFFFFF");
         colors["VEIL"] = Dark ? "#47000000" : "#40FFFFFF";
         string xaml = Xaml;
         foreach (var kv in colors) xaml = xaml.Replace("{" + kv.Key + "}", kv.Value);
@@ -1112,7 +1112,7 @@ static class Program {
         if (f[0] != "show" || f.Length < 9) return;
         var pop = new Popup();
         try {
-            pop.Id = int.Parse(f[1]); pop.Kind = f[2]; pop.Accent = f[3]; pop.Dark = f[4] != "light";
+            pop.Id = int.Parse(f[1]); pop.Kind = f[2]; pop.Accent = f[3]; pop.Dark = !f[4].StartsWith("light"); pop.Solid = f[4].EndsWith("-solid");
             pop.Hwnd = new IntPtr(long.Parse(f[5])); pop.Seconds = int.Parse(f[6]); pop.Page = f[7] == "1";
             pop.App = Encoding.UTF8.GetString(Convert.FromBase64String(f[8]));
             popups.Add(pop);

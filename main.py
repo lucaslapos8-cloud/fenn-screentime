@@ -503,7 +503,8 @@ def show_popup(kind, key, hwnd=0, seconds=None, preview=False):
     if key and kind != "toast":
         R.kills.pop(key, None)  # the popup decides now; nothing closes behind its back
     try:
-        POPUP.show(kind, name, accent(), app.dark, hwnd, LIMIT_SECONDS.get(kind, 15) if seconds is None else seconds,
+        theme = ("dark" if app.dark else "light") + ("-solid" if S["popup_style"] == "solid" else "")
+        POPUP.show(kind, name, accent(), theme, hwnd, LIMIT_SECONDS.get(kind, 15) if seconds is None else seconds,
                    {"key": key, "preview": preview, "hwnd": int(hwnd or 0)},
                    page=bool(key and key.startswith("web:")))
     except Exception:
@@ -1662,6 +1663,8 @@ def view_settings(w):
             label_text("Week starts on"),
             fenn.chips("week_start", ["Mon", "Sun"], 0 if S["week_start"] == 0 else 1),
             fenn.toggle("clock24", S["clock24"], "24-hour clock"),
+            label_text("Time Limit window"),
+            fenn.chips("popup_style", ["Glass", "Solid"], 1 if S["popup_style"] == "solid" else 0),
             label_text("Accent colour")]
     kids.append(reg(d.swatches(w, COLORS, S["color"], app.accent, app.dark), "swatches"))
     kids.append(fenn.text_input("hex%d" % R.hex_gen, accent().upper(), hint="#RRGGBB", width=120))
@@ -2044,6 +2047,9 @@ def handle(eid, kind, value):
         db.save_settings()
     elif eid == "week_start" and idx in (0, 1):
         S["week_start"] = 0 if idx == 0 else 6
+        db.save_settings()
+    elif eid == "popup_style" and idx in (0, 1):
+        S["popup_style"] = "solid" if idx == 1 else "glass"
         db.save_settings()
     elif eid == "clock24":
         S["clock24"] = bool(value)

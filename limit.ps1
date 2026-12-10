@@ -163,17 +163,18 @@ if ($Parent) {
     try { $script:parentProc = [System.Diagnostics.Process]::GetProcessById($Parent) } catch { exit }
 }
 
-$dark = $Theme -ne "light"
+$dark = -not $Theme.StartsWith("light")
+$solid = $Theme.EndsWith("-solid")   # a filled card instead of glass; the blurred app behind stays
 $C = @{
     ACCENT = $Accent
-    TINT   = $(if ($dark) { "#C71C1C1E" } else { "#D1F4F4F7" })   # ~78% / 82%: frosted, a little see-through
-    RIM    = $(if ($dark) { "#26FFFFFF" } else { "#40FFFFFF" })
+    TINT   = $(if ($solid) { if ($dark) { "#FF2C2C2E" } else { "#FFF9F9FB" } } elseif ($dark) { "#C71C1C1E" } else { "#D1F4F4F7" })   # glass: ~78% / 82%, frosted
+    RIM    = $(if ($solid) { if ($dark) { "#1FFFFFFF" } else { "#14000000" } } elseif ($dark) { "#26FFFFFF" } else { "#40FFFFFF" })
     TEXT   = $(if ($dark) { "#FFFFFF" } else { "#1C1C1E" })
     DIM    = $(if ($dark) { "#B0FFFFFF" } else { "#A01C1C1E" })
-    ROW    = $(if ($dark) { "#40767680" } else { "#33767680" })
+    ROW    = $(if ($solid) { if ($dark) { "#FF3A3A3C" } else { "#FFE9E9EE" } } elseif ($dark) { "#40767680" } else { "#33767680" })
     SEP    = $(if ($dark) { "#30FFFFFF" } else { "#22000000" })
     HOVER  = $(if ($dark) { "#18FFFFFF" } else { "#10000000" })
-    SAND   = $(if ($dark) { "#1C1C1E" } else { "#FFFFFF" })
+    SAND   = $(if ($solid) { if ($dark) { "#2C2C2E" } else { "#F9F9FB" } } elseif ($dark) { "#1C1C1E" } else { "#FFFFFF" })
     VEIL   = $(if ($dark) { "#47000000" } else { "#40FFFFFF" })   # over the blurred window
 }
 

@@ -289,6 +289,8 @@ Nook contributors).
 - Several tabs of a blocked site: OK closes the tab and the Time Limit window
   simply stays for the next tab of the same site (no new animation); it closes
   when the next tab is another site. Strict does the same.
+- Settings > Display > Time Limit window: Glass (as before) or Solid, a filled
+  card with no see-through. The blurred app behind it stays the same.
 - Instant: Screen Time is now told by Windows the moment you switch apps or
   browser tabs instead of checking every second. The popup shows about a
   third of a second after a limited app or site comes up, and goes away
