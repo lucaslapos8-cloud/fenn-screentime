@@ -135,10 +135,13 @@ Downloads) · **Delete all data** (click twice).
 - A video in a window (not fullscreen) with no keyboard or mouse input stops
   counting after the idle limit.
 - Websites work in Chrome, Edge, Brave, Opera, Vivaldi, Helium and other
-  Chromium browsers, and in Firefox and its relatives. Other browsers count
-  as one app. Private windows are recognised by the browser's own
-  "Incognito", "InPrivate" or "Private" label; a browser in another language
-  may show its private windows as ordinary ones.
+  Chromium browsers, and in Firefox and its relatives (LibreWolf, Zen,
+  Floorp, Waterfox...). A browser that isn't on Screen Time's list is found
+  by its engine: a Chromium or Firefox window with an address bar (it may
+  take a few seconds the first time). Browsers on other engines count as one
+  app. Firefox's private windows are recognised in any language; Chromium
+  browsers' by their "Incognito", "InPrivate" or "Private" label, so one in
+  another language may show its private windows as ordinary ones.
 - Sites without an icon in the browser's cache (or only an ICO or SVG one)
   get a coloured letter.
 - Store apps hosted by Windows' ApplicationFrameHost are recognised by their
@@ -152,8 +155,7 @@ Downloads) · **Delete all data** (click twice).
 - Websites (can be switched off): the browser's address bar is read the way
   screen readers do it, and only the site's name (`youtube.com`) is kept;
   the full address, the page title and the page are never stored or passed
-  on. Firefox private windows are recognised from the window's title, which
-  is checked and not kept. Site icons are copied from the browser's own icon
+  on. Firefox private windows are recognised from the window's taskbar id. Site icons are copied from the browser's own icon
   cache on this PC (read-only copy).
 - Everything is in the plugin's data folder (`FENN_DATA_DIR`):
   `settings.json`, `apps.json` (name, program path and category of each
@@ -293,6 +295,11 @@ Nook contributors).
   card with no see-through. The blurred app behind it stays the same.
 - Fixed: pressing OK on a website's last tab could freeze the Time Limit
   window ("not responding") and leave the browser half-closed.
+- Websites in every browser engine: Firefox (also a brand-new one whose
+  address bar appears a few seconds late), its relatives, and any Chromium
+  or Firefox-based browser not on the list, found by its address bar.
+  Firefox private windows are recognised in any language, and Firefox from
+  the Microsoft Store counts as Firefox.
 - Instant: Screen Time is now told by Windows the moment you switch apps or
   browser tabs instead of checking every second. The popup shows about a
   third of a second after a limited app or site comes up, and goes away

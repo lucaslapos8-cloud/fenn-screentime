@@ -160,10 +160,10 @@ _sig(shell32.SHGetPropertyStoreForWindow, [wintypes.HWND, ctypes.POINTER(GUID), 
 _aumid_cache = {}
 
 
-def window_aumid(hwnd):
+def window_aumid(hwnd, fresh=False):
     """The window's AppUserModelID, or None. Installed web apps (PWAs) have
-    their own even though a browser runs them."""
-    if hwnd in _aumid_cache:
+    their own even though a browser runs them. fresh: don't use the cache."""
+    if hwnd in _aumid_cache and not fresh:
         return _aumid_cache[hwnd]
     out = None
     ps = ctypes.c_void_p()
@@ -499,10 +499,12 @@ def is_locked(fg=None):
 
 
 BROWSER_EXES = set(["chrome.exe", "msedge.exe", "brave.exe", "opera.exe", "vivaldi.exe", "chromium.exe",
-                    "thorium.exe", "arc.exe", "yandex.exe", "firefox.exe"])
+                    "thorium.exe", "arc.exe", "yandex.exe"])
 
 
 def browser_exe(path):
+    """Chromium browsers that run installed web apps (PWAs) in their own windows.
+    Not Firefox: the Store edition's own id ("Mozilla.Firefox_...!App") looks like one."""
     return ntpath.basename(path or "").lower() in BROWSER_EXES
 
 

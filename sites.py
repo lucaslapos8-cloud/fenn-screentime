@@ -17,23 +17,50 @@ import subprocess
 import threading
 import time
 
+import winapi
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 PRIVATE = "~private"   # the site key for private windows
 OTHER = "~other"       # browser time on no website (new tab, settings) - only shown, never stored
 
+# Known browsers by engine. Any other program whose window has a Chromium or
+# Firefox address bar is found too (Helper.kind): these only save that first look.
 CHROMIUM = {"chrome.exe", "msedge.exe", "brave.exe", "opera.exe", "vivaldi.exe", "chromium.exe",
-            "thorium.exe", "arc.exe", "yandex.exe", "iridium.exe", "supermium.exe", "cent.exe"}
-FIREFOX = {"firefox.exe", "librewolf.exe", "waterfox.exe", "floorp.exe", "zen.exe", "mercury.exe"}
+            "thorium.exe", "arc.exe", "yandex.exe", "iridium.exe", "supermium.exe", "cent.exe",
+            "comet.exe", "dia.exe", "whale.exe", "sidekick.exe", "maxthon.exe", "slimjet.exe", "epic.exe",
+            "avastbrowser.exe", "avgbrowser.exe", "ccleanerbrowser.exe", "nortonbrowser.exe", "torch.exe",
+            "360chrome.exe", "360se.exe", "qqbrowser.exe", "sogouexplorer.exe", "catsxp.exe", "ungoogled-chromium.exe"}
+FIREFOX = {"firefox.exe", "librewolf.exe", "waterfox.exe", "floorp.exe", "zen.exe", "mercury.exe",
+           "mullvadbrowser.exe", "icecat.exe", "ghostery.exe", "palemoon.exe", "basilisk.exe", "seamonkey.exe"}
+# Built on a browser engine, but not browsers: never asked.
+NOT_BROWSERS = {"thunderbird.exe", "betterbird.exe", "msedgewebview2.exe", "explorer.exe"}
+ENGINE_CLASSES = ("MozillaWindowClass", "Chrome_WidgetWin_1")
+MAX_LOOKS, MAX_LOOKS_GECKO = 3, 8   # looks (2 s apart, while in front) before a program counts as no browser
 
 
 def browser_kind(path):
-    """'chromium', 'firefox' or None for an exe path."""
+    """'chromium', 'firefox' or None for an exe path (the known browsers only; see Helper.kind)."""
     exe = ntpath.basename(path or "").lower()
     if exe in CHROMIUM:
         return "chromium"
     if exe in FIREFOX:
         return "firefox"
-    return None
+    return _found.get(exe) or None
+
+
+_found = {}   # exe -> "chromium" | "firefox" | "" (looked, no address bar): this session
+
+
+def _class_of(hwnd):
+    buf = winapi.ctypes.create_unicode_buffer(64)
+    winapi.u32.GetClassNameW(hwnd, buf, 64)
+    return buf.value
+
+
+def firefox_private(hwnd):
+    """Firefox (and forks) give private windows their own taskbar id, whatever the language."""
+    aumid = winapi.window_aumid(hwnd, fresh=True) or ""
+    return aumid.endswith("PrivateBrowsingAUMID")
 
 
 def label(site):
@@ -56,6 +83,8 @@ class Helper(object):
         self.asked = {}        # hwnd -> monotonic time of the last question
         self.fails = 0
         self.log = log
+        self.probes = {}       # exe -> (tries, monotonic time of the last)
+        self.probing = {}      # hwnd -> exe being looked at
 
     def _start(self):
         self.proc = subprocess.Popen(
@@ -70,6 +99,9 @@ class Helper(object):
         try:
             for line in proc.stdout:
                 parts = line.rstrip("\r\n").split("|")
+                if len(parts) >= 3 and parts[0] == "k":
+                    self._engine(parts[1], parts[2])
+                    continue
                 if len(parts) >= 4 and parts[0] == "r":
                     try:
                         hwnd = int(parts[1])
@@ -85,13 +117,53 @@ class Helper(object):
         except (OSError, ValueError):
             pass
 
-    def ask(self, hwnd, kind, every=2.0):
+    def kind(self, path, hwnd=0):
+        """'chromium', 'firefox' or None. A program not on the lists is looked at
+        once (in the background) when its window looks like a browser engine's:
+        a browser if it has an address bar. Until then None."""
+        k = browser_kind(path)
+        if k or not hwnd or not path:
+            return k
+        exe = ntpath.basename(path).lower()
+        if exe in _found or exe in NOT_BROWSERS:
+            return None
+        tries, last = self.probes.get(exe, (0, -99.0))
         now = time.monotonic()
-        if now - self.asked.get(hwnd, -99.0) < every:
+        if now - last < 2.0:
+            return None
+        try:
+            cls = _class_of(hwnd)
+        except Exception:
+            return None
+        if cls not in ENGINE_CLASSES:
+            return None
+        # a Firefox-engine window shows its address bar to screen readers only some
+        # seconds after the first look (a new profile: ~8 s): look longer there
+        if tries >= (MAX_LOOKS_GECKO if cls == "MozillaWindowClass" else MAX_LOOKS):
+            _found[exe] = ""   # never an address bar: an app (Discord, VS Code, Zotero...)
+            return None
+        self.probes[exe] = (tries + 1, now)
+        self.probing[hwnd] = exe
+        self._send("d|%d\n" % hwnd)
+        return None
+
+    def _engine(self, hwnd_text, kind):
+        try:
+            hwnd = int(hwnd_text)
+        except ValueError:
             return
-        self.asked[hwnd] = now
-        if len(self.asked) > 128:
-            self.asked.clear()
+        exe = self.probing.pop(hwnd, None)
+        if not exe:
+            return
+        if kind in ("chromium", "firefox"):
+            _found[exe] = kind
+            if self.on_change:
+                try:
+                    self.on_change(hwnd)   # look at it again now: it's a browser
+                except Exception:
+                    pass
+
+    def _send(self, line):
         with self.lock:
             try:
                 if self.proc is None or self.proc.poll() is not None:
@@ -100,10 +172,33 @@ class Helper(object):
                     if self.proc is not None:
                         self.fails += 1
                     self._start()
-                self.proc.stdin.write("q|%d|%s\n" % (hwnd, kind))
+                self.proc.stdin.write(line)
                 self.proc.stdin.flush()
             except (OSError, ValueError):
                 self.proc = None
+
+    def ask(self, hwnd, kind, every=2.0):
+        now = time.monotonic()
+        if now - self.asked.get(hwnd, -99.0) < every:
+            return
+        self.asked[hwnd] = now
+        if len(self.asked) > 128:
+            self.asked.clear()
+        if kind == "firefox":
+            try:
+                private = firefox_private(hwnd)
+            except Exception:
+                private = False
+            if private:   # no need to read the address bar at all
+                old = self.answers.get(hwnd)
+                self.answers[hwnd] = ("", True, now)
+                if self.on_change and (old is None or old[:2] != ("", True)):
+                    try:
+                        self.on_change(hwnd)
+                    except Exception:
+                        pass
+                return
+        self._send("q|%d|%s\n" % (hwnd, kind))
 
     def latest(self, hwnd, max_age=6.0):
         """(site, private) for the window, or None when there's no fresh answer."""

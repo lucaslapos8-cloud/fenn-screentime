@@ -243,7 +243,7 @@ def current_site(fg):
     """The website in the foreground browser window, "~private", or None."""
     if not S["sites"] or fg is None or not fg.path or fg.aumid:
         return None  # installed web apps count as themselves, never as browser time
-    kind = sites.browser_kind(fg.path)
+    kind = HELPER.kind(fg.path, fg.hwnd)
     if not kind:
         return None
     HELPER.ask(fg.hwnd, kind, every=0.5 if site_limits() else 2.0)
@@ -592,7 +592,7 @@ def fast_tick():
         fg = winapi.foreground()
         if fg is None or not fg.path or fg.aumid or winapi.is_locked(fg):
             return
-        kind = sites.browser_kind(fg.path)
+        kind = HELPER.kind(fg.path, fg.hwnd)
         if not kind or fg.key.startswith("~") or fg.key in S["ignored"] or fg.key in store.DEFAULT_IGNORED:
             return
         HELPER.ask(fg.hwnd, kind, every=0.5)
@@ -619,7 +619,7 @@ def instant_check():
     day = db.day(R.cur_ds)
     if limit_of(fg.key) and not POPUP.busy(fg.hwnd):
         check_limit(day, fg.key, fg)
-    kind = sites.browser_kind(fg.path) if (fg.path and not fg.aumid and S["sites"]) else None
+    kind = HELPER.kind(fg.path, fg.hwnd) if (fg.path and not fg.aumid and S["sites"]) else None
     if kind and site_limits():
         EVENTS.watch_pid(fg.pid)                 # its tab switches are reported from now on
         HELPER.ask(fg.hwnd, kind, every=0.05)    # the answer comes back as site_changed
@@ -642,7 +642,7 @@ def on_win_event(msg):
                 return
             info = fg if fg is not None and fg.hwnd == hwnd else winapi.window_info(hwnd)
             path = info.path if info is not None else ""
-            kind = sites.browser_kind(path) if path else None
+            kind = HELPER.kind(path, hwnd) if path else None
             if kind and S["sites"] and site_limits():
                 # the title changes a moment before the address bar does: read it now and a few times more
                 HELPER.ask(hwnd, kind, every=0.05)
@@ -742,7 +742,7 @@ def finish_tab_closes():
             R.tabclose.pop((key, hwnd), None)
             if (key, hwnd) in R.held:   # its popup stays: the next tab decides (see held_tick)
                 R.held[(key, hwnd)] = now
-                kind = sites.browser_kind(fg.path) if fg.path else None
+                kind = HELPER.kind(fg.path, fg.hwnd) if fg.path else None
                 if kind:
                     R.reask = [r for r in R.reask if r[1] != hwnd] + [(now + d, hwnd, kind) for d in (0.05, 0.15, 0.3, 0.6)]
                 continue
