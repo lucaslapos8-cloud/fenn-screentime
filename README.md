@@ -243,8 +243,12 @@ don't install it, or keep the limit mode on Notify.
   `a|id|answer`). `limit.ps1` is the same window in PowerShell, one process
   per popup, used until the shield is built or if it can't be. The blur
   photos are taken already shrunk (GDI StretchBlt, HALFTONE), and website
-  popups sit over the browser's page (Chromium's page window, or the UIA
-  document).
+  popups sit over exactly the browser's page (Chromium's page window, or
+  Firefox's content area as UI Automation sees it), wherever the tabs are.
+  The browser's tab panel is cut out of the glass when it lies over the page
+  (a panel that slides out on hover, a floating one); a background thread
+  reads its place with UI Automation a few times a second while a website's
+  popup is open.
   `winapi.py` closes apps by posting WM_CLOSE to their windows and, in
   Strict, ending the processes left after 5 seconds.
 - `audio.py`: Windows Core Audio sessions on every output device; programs
@@ -300,6 +304,11 @@ Nook contributors).
   or Firefox-based browser not on the list, found by its address bar.
   Firefox private windows are recognised in any language, and Firefox from
   the Microsoft Store counts as Firefox.
+- A website's Time Limit window covers only the page in every tab layout:
+  vertical tabs on the left or right, any width, collapsed or expanded,
+  Helium's zen mode, Firefox's and Edge's vertical tabs. Panels that slide
+  out on hover still do and show above the window, and the mouse at a
+  window's edge still reaches hidden tabs and toolbars.
 - Instant: Screen Time is now told by Windows the moment you switch apps or
   browser tabs instead of checking every second. The popup shows about a
   third of a second after a limited app or site comes up, and goes away

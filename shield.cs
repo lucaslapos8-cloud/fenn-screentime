@@ -56,6 +56,9 @@ static class Native {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint flags);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
     [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
     [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr h, int i, int v);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
@@ -325,7 +328,9 @@ class Popup {
 
     Drawing.Rectangle tgt, frameRect;
     bool square, paged;
-    int pageTop;
+    int[] pageEdge;   // the page's distance from the window's left, top, right and bottom (remembered)
+    bool edgeL, edgeT, edgeR, edgeB;          // which page sides are the window's own edges
+    List<Drawing.Rectangle> tabRects = new List<Drawing.Rectangle>();   // the browser's tab strips (screen)
     string uiaKey = "";
     int[] uiaInset;
     bool uiaBusy, chromium;
@@ -385,15 +390,18 @@ class Popup {
         if (Page) {
             Drawing.Rectangle pg;
             if (GetPageRect(fr, out pg)) {
-                paged = true;
-                pageTop = pg.Y - fr.Y;      // remembered: while the browser swaps its page window the popup stays put
-                result = pg;
-                return true;
+                // remembered: while the browser swaps its page window the popup stays put
+                pageEdge = new int[] { pg.X - fr.X, pg.Y - fr.Y, fr.Right - pg.Right, fr.Bottom - pg.Bottom };
             }
-            if (pageTop > 0) {
-                paged = true;
-                result = new Drawing.Rectangle(fr.X, fr.Y + pageTop, fr.Width, fr.Height - pageTop);
-                return true;
+            if (pageEdge != null) {
+                int[] e = pageEdge;
+                var pr = new Drawing.Rectangle(fr.X + e[0], fr.Y + e[1], fr.Width - e[0] - e[2], fr.Height - e[1] - e[3]);
+                if (pr.Width >= 200 && pr.Height >= 120) {
+                    paged = true;
+                    edgeL = e[0] == 0; edgeT = e[1] == 0; edgeR = e[2] == 0; edgeB = e[3] == 0;
+                    result = pr;
+                    return true;
+                }
             }
         }
         result = fr;
@@ -416,12 +424,18 @@ class Popup {
             c.L = fr.X + uiaInset[0]; c.T = fr.Y + uiaInset[1];
             c.R = fr.Right - uiaInset[2]; c.B = fr.Bottom - uiaInset[3];
         }
-        c.L = Math.Max(c.L, fr.X); c.R = Math.Min(c.R, fr.Right); c.B = Math.Min(c.B, fr.Bottom);
-        if (c.T < fr.Y + 24 || c.T > fr.Y + fr.Height / 2) return false;
-        if (c.R - c.L < fr.Width / 2 || c.B - c.T < 120) return false;
-        // only the top stops at the toolbar: some browsers frame the page with a
-        // few pixels of border, which would stay sharp at the sides and bottom
-        result = new Drawing.Rectangle(fr.X, c.T, fr.Width, fr.Bottom - c.T);
+        // Exactly the page, wherever the browser puts its tabs and panels (on top, on
+        // either side, any width). A side within a few pixels of the window's edge is
+        // a border around the page: covered too, or it would stay sharp.
+        const int SNAP = 12;
+        int L = c.L - fr.X <= SNAP ? fr.X : c.L;
+        int T = c.T - fr.Y <= SNAP ? fr.Y : c.T;
+        int R = fr.Right - c.R <= SNAP ? fr.Right : c.R;
+        int B = fr.Bottom - c.B <= SNAP ? fr.Bottom : c.B;
+        L = Math.Max(L, fr.X); T = Math.Max(T, fr.Y); R = Math.Min(R, fr.Right); B = Math.Min(B, fr.Bottom);
+        if (T > fr.Y + fr.Height / 2) return false;
+        if (R - L < Math.Max(200, fr.Width / 4) || B - T < 120) return false;
+        result = new Drawing.Rectangle(L, T, R - L, B - T);
         return true;
     }
 
@@ -432,10 +446,12 @@ class Popup {
         var t = new Thread(delegate() {
             int[] inset = null;
             try { inset = UiaInset(h, fr); } catch { }
+            if (inset == null) Thread.Sleep(700);   // not there yet (a page still loading): look again soon
             Glass.Dispatcher.BeginInvoke(new Action(delegate {
                 uiaBusy = false;
                 if (closing) return;
                 if (inset != null) uiaInset = inset;
+                else uiaKey = "";   // ask again on the next fit
                 Refit();
             }));
         });
@@ -445,12 +461,25 @@ class Popup {
     }
 
     static int[] UiaInset(IntPtr hwnd, Drawing.Rectangle fr) {
+        var A = typeof(System.Windows.Automation.AutomationElement);
         var root = System.Windows.Automation.AutomationElement.FromHandle(hwnd);
-        var cond = new System.Windows.Automation.PropertyCondition(
-            System.Windows.Automation.AutomationElement.ControlTypeProperty, System.Windows.Automation.ControlType.Document);
-        var doc = root.FindFirst(System.Windows.Automation.TreeScope.Descendants, cond);
-        if (doc == null) return null;
-        Rect b = doc.Current.BoundingRectangle;
+        // Firefox and every browser built on it: the content area is "tabbrowser-tabpanels"
+        // (its own page reports no size while it loads, a preloaded new tab a wrong one)
+        Rect b = Rect.Empty;
+        var panels = root.FindFirst(System.Windows.Automation.TreeScope.Descendants, new System.Windows.Automation.PropertyCondition(
+            System.Windows.Automation.AutomationElement.AutomationIdProperty, "tabbrowser-tabpanels"));
+        if (panels != null) b = panels.Current.BoundingRectangle;
+        if (b.IsEmpty || b.Width < 200 || b.Height < 120) {   // others: the biggest web page on the screen
+            b = Rect.Empty;
+            var docs = root.FindAll(System.Windows.Automation.TreeScope.Descendants, new System.Windows.Automation.PropertyCondition(
+                System.Windows.Automation.AutomationElement.ControlTypeProperty, System.Windows.Automation.ControlType.Document));
+            foreach (System.Windows.Automation.AutomationElement d in docs) {
+                if (d.Current.IsOffscreen) continue;
+                Rect r = d.Current.BoundingRectangle;
+                if (!r.IsEmpty && (b.IsEmpty || r.Width * r.Height > b.Width * b.Height)) b = r;
+            }
+        }
+        if (b.IsEmpty) return null;
         return new int[] { (int)b.Left - fr.X, (int)b.Top - fr.Y, fr.Right - (int)b.Right, fr.Bottom - (int)b.Bottom };
     }
 
@@ -660,6 +689,7 @@ class Popup {
             Native.GetClassName(Hwnd, cls, 64);
             chromium = cls.ToString().StartsWith("Chrome_WidgetWin");
             Watch();
+            if (Page) WatchTabs();
             if (Gpu.Init()) {
                 try { cap = new Gpu.Capture(Hwnd, OnFrame); }
                 catch (Exception e) { Console.Error.WriteLine("capture: " + e.Message); cap = null; }
@@ -707,6 +737,7 @@ class Popup {
         hooks = new IntPtr[0];
         if (follow != null) follow.Stop();
         if (timer != null) timer.Stop();
+        if (clickWatch != null) clickWatch.Stop();
         if (cap != null) { cap.Dispose(); cap = null; }
         try { Glass.Close(); } catch { }
         try { PillWin.Close(); } catch { }
@@ -733,23 +764,137 @@ class Popup {
         Place();
     }
 
-    // Rounded like the app's window (none when maximized); a browser page has square top corners.
+    // Rounded like the app's window (none when maximized). A browser page: rounded
+    // only where it meets the window's rounded corners; a 1-pixel strip left open
+    // where it meets the window's edge (the mouse at the edge still reaches the
+    // browser: hidden tabs and panels slide out); holes where the browser's tab
+    // strip lies over it (a panel that slid out, a floating one).
     void Shape(IntPtr h) {
-        int r = (int)Math.Round(8 * dip);
-        if (square) {
-            int pref = 1; Native.DwmSetWindowAttribute(h, 33, ref pref, 4);   // DWMWCP_DONOTROUND
-            Native.SetWindowRgn(h, IntPtr.Zero, true);
-        } else if (paged) {
-            int pref = 1; Native.DwmSetWindowAttribute(h, 33, ref pref, 4);
-            IntPtr a = Native.CreateRectRgn(0, 0, tgt.Width, tgt.Height - r);
-            IntPtr b = Native.CreateRoundRectRgn(0, 0, tgt.Width + 1, tgt.Height + 1, 2 * r, 2 * r);
-            Native.CombineRgn(a, a, b, 2);   // RGN_OR
-            Native.DeleteObject(b);
-            Native.SetWindowRgn(h, a, true);   // the window owns the region now
-        } else {
-            int pref = 2; Native.DwmSetWindowAttribute(h, 33, ref pref, 4);   // DWMWCP_ROUND, like the app
-            Native.SetWindowRgn(h, IntPtr.Zero, true);
+        int W = tgt.Width, H = tgt.Height, r = (int)Math.Round(8 * dip);
+        var holes = new List<Drawing.Rectangle>();
+        if (paged) {
+            foreach (Drawing.Rectangle t in tabRects) {
+                Drawing.Rectangle x = Drawing.Rectangle.Intersect(t, tgt);
+                if (x.Width <= 0 || x.Height <= 0 || (long)x.Width * x.Height > (long)W * H / 2) continue;
+                x.Offset(-tgt.X, -tgt.Y);
+                holes.Add(x);
+            }
         }
+        if (!paged) {
+            int pref = square ? 1 : 2;   // DWMWCP_DONOTROUND / DWMWCP_ROUND, like the app
+            Native.DwmSetWindowAttribute(h, 33, ref pref, 4);
+            Native.SetWindowRgn(h, IntPtr.Zero, true);
+            return;
+        }
+        int none = 1; Native.DwmSetWindowAttribute(h, 33, ref none, 4);
+        bool round = !square;
+        IntPtr rg = round ? Native.CreateRoundRectRgn(0, 0, W + 1, H + 1, 2 * r, 2 * r) : Native.CreateRectRgn(0, 0, W, H);
+        if (round) {   // square again wherever the page isn't in the window's corner
+            Square(rg, !(edgeL && edgeT), 0, 0, r);
+            Square(rg, !(edgeR && edgeT), W - r, 0, r);
+            Square(rg, !(edgeL && edgeB), 0, H - r, r);
+            Square(rg, !(edgeR && edgeB), W - r, H - r, r);
+        }
+        if (edgeL) Cut(rg, new Drawing.Rectangle(0, 0, 1, H));
+        if (edgeR) Cut(rg, new Drawing.Rectangle(W - 1, 0, 1, H));
+        if (edgeT) Cut(rg, new Drawing.Rectangle(0, 0, W, 1));
+        foreach (Drawing.Rectangle x in holes) Cut(rg, x);
+        Native.SetWindowRgn(h, rg, true);   // the window owns the region now
+    }
+    static void Square(IntPtr rg, bool yes, int x, int y, int r) {
+        if (!yes) return;
+        IntPtr b = Native.CreateRectRgn(x, y, x + r, y + r);
+        Native.CombineRgn(rg, rg, b, 2);   // RGN_OR
+        Native.DeleteObject(b);
+    }
+    static void Cut(IntPtr rg, Drawing.Rectangle x) {
+        IntPtr b = Native.CreateRectRgn(x.X, x.Y, x.Right, x.Bottom);
+        Native.CombineRgn(rg, rg, b, 4);   // RGN_DIFF
+        Native.DeleteObject(b);
+    }
+
+    // ---- the browser's tab strip, as screen readers see it (Chromium and Firefox
+    // both show it as a "Tab" list outside the web page). Read on a background
+    // thread: UI Automation waits on the browser, and the browser can wait on us.
+    void WatchTabs() {
+        IntPtr hw = Hwnd;
+        var t = new Thread(delegate() {
+            List<System.Windows.Automation.AutomationElement> tabs = null;
+            DateTime refind = DateTime.MinValue;
+            string last = "";
+            while (!closing) {
+                try {
+                    if (tabs == null || DateTime.Now >= refind) {
+                        tabs = FindTabs(System.Windows.Automation.AutomationElement.FromHandle(hw));
+                        refind = DateTime.Now.AddSeconds(tabs.Count > 0 ? 8 : 3);
+                    }
+                    var rects = new List<Drawing.Rectangle>();
+                    foreach (var el in tabs) {
+                        Rect b = el.Current.BoundingRectangle;
+                        if (b.IsEmpty || b.Width < 4 || b.Height < 4) continue;
+                        rects.Add(new Drawing.Rectangle((int)Math.Round(b.X), (int)Math.Round(b.Y),
+                                                        (int)Math.Round(b.Width), (int)Math.Round(b.Height)));
+                    }
+                    string key = string.Join(";", rects.ConvertAll(delegate(Drawing.Rectangle x) { return x.ToString(); }).ToArray());
+                    if (key != last) {
+                        last = key;
+                        Glass.Dispatcher.BeginInvoke(new Action(delegate {
+                            if (closing) return;
+                            tabRects = rects;
+                            IntPtr gh = new WindowInteropHelper(Glass).Handle;
+                            if (gh != IntPtr.Zero && hasArea) Shape(gh);
+                        }));
+                    }
+                } catch {
+                    tabs = null;   // gone (the window changed or closed): look again
+                    if (!Native.IsWindow(hw)) return;
+                }
+                Thread.Sleep(150);
+            }
+        });
+        t.IsBackground = true;
+        t.SetApartmentState(ApartmentState.MTA);
+        t.Start();
+    }
+
+    // The tab list's whole panel (a vertical strip: the list itself may be just its
+    // top row): its biggest ancestor still well under half the window.
+    static System.Windows.Automation.AutomationElement Panel(System.Windows.Automation.AutomationElement tab,
+                                                             System.Windows.Automation.AutomationElement root) {
+        Rect w = root.Current.BoundingRectangle;
+        double limit = w.Width * w.Height * 0.4;
+        var walker = System.Windows.Automation.TreeWalker.ControlViewWalker;
+        var best = tab;
+        Rect tb = tab.Current.BoundingRectangle;
+        var a = walker.GetParent(tab);
+        for (int i = 0; i < 6 && a != null; i++) {
+            Rect r = a.Current.BoundingRectangle;
+            if (r.IsEmpty || r.Width * r.Height >= limit || !r.Contains(tb)) break;
+            best = a;
+            a = walker.GetParent(a);
+        }
+        return best;
+    }
+
+    static List<System.Windows.Automation.AutomationElement> FindTabs(System.Windows.Automation.AutomationElement root) {
+        var found = new List<System.Windows.Automation.AutomationElement>();
+        var walker = System.Windows.Automation.TreeWalker.ControlViewWalker;
+        var queue = new Queue<KeyValuePair<System.Windows.Automation.AutomationElement, int>>();
+        queue.Enqueue(new KeyValuePair<System.Windows.Automation.AutomationElement, int>(root, 0));
+        int seen = 0;
+        while (queue.Count > 0 && seen < 1500) {
+            var it = queue.Dequeue();
+            var c = walker.GetFirstChild(it.Key);
+            while (c != null && seen < 1500) {
+                seen++;
+                var ct = c.Current.ControlType;
+                if (ct == System.Windows.Automation.ControlType.Tab) found.Add(Panel(c, root));
+                else if (ct != System.Windows.Automation.ControlType.Document && it.Value < 20)   // never inside a web page
+                    queue.Enqueue(new KeyValuePair<System.Windows.Automation.AutomationElement, int>(c, it.Value + 1));
+                c = walker.GetNextSibling(c);
+            }
+        }
+        return found;
     }
 
     void Place() {
@@ -1051,9 +1196,48 @@ class Popup {
     void OnFollow(object sender, EventArgs e) {
         DateTime t = DateTime.Now;
         if (t >= nextPoll) Refit();
+        if (paged && !Preview && glassOn && !answered && !held) BrowserHover();
         if (cap == null && !shooting && t >= nextShot && !Preview && !answered && glassOn && AppInFront()) {
             nextShot = t.AddSeconds(1);
             RefreshPhoto();
+        }
+    }
+
+    // The mouse on the browser's own visible parts (its tabs, a panel, the 1-pixel
+    // edge): the browser gets the focus back, so panels that slide out on hover do
+    // (browsers only do that in their active window). A click on the card takes it again.
+    // Back on the card without having clicked in the browser: the card takes the focus
+    // again (the panel slides back in). After a click (a tab, the address bar) the
+    // browser keeps it: someone may be typing there.
+    bool handedOff, clickedInBrowser;
+    DispatcherTimer clickWatch;
+    void BrowserHover() {
+        Native.POINT p;
+        if (!Native.GetCursorPos(out p)) return;
+        IntPtr under = Native.WindowFromPoint(p);
+        bool overBrowser = under != IntPtr.Zero && Native.GetAncestor(under, 2) == Hwnd;   // GA_ROOT
+        IntPtr fg = Native.GetForegroundWindow();
+        IntPtr me = new WindowInteropHelper(Glass).Handle;
+        if (overBrowser && fg == me) {
+            Native.SetForegroundWindow(Hwnd);
+            handedOff = true; clickedInBrowser = false;
+            if (clickWatch == null) {
+                clickWatch = new DispatcherTimer(); clickWatch.Interval = TimeSpan.FromMilliseconds(15);
+                clickWatch.Tick += delegate {
+                    if (!handedOff) { clickWatch.Stop(); return; }
+                    if ((Native.GetAsyncKeyState(0x01) & 0x8000) != 0 || (Native.GetAsyncKeyState(0x02) & 0x8000) != 0) {
+                        Native.POINT q; IntPtr u;
+                        if (Native.GetCursorPos(out q) && (u = Native.WindowFromPoint(q)) != IntPtr.Zero && Native.GetAncestor(u, 2) == Hwnd)
+                            clickedInBrowser = true;
+                    }
+                };
+            }
+            clickWatch.Start();
+        } else if (!overBrowser && handedOff) {
+            handedOff = false;
+            if (clickWatch != null) clickWatch.Stop();
+            if (!clickedInBrowser && fg == Hwnd && under != IntPtr.Zero && Native.GetAncestor(under, 2) == me)
+                Native.SetForegroundWindow(me);
         }
     }
 
