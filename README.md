@@ -165,6 +165,10 @@ Downloads) · **Delete all data** (click twice).
   folder, readable) with the C# compiler that comes with Windows (.NET
   Framework 4). Nothing is downloaded. It runs only while you have limits
   set, ends with the plugin, and never connects anywhere.
+- While a Time Limit window is open, it watches the app it covers through
+  Windows' own window capture (the one screen recorders use), shrunk to a
+  tiny picture on the graphics card, only to draw the live blur. Pictures stay
+  in memory and are never saved or sent.
 
 ## Disclaimer
 
@@ -226,6 +230,13 @@ don't install it, or keep the limit mode on Notify.
   into the data folder (once per version of the source) and keeps it running
   while limits are set (about 75 MB): every popup is a window it opens in
   about 0.1 s and moves with its app within a few milliseconds (WinEvents).
+  The blur is an ordinary window (resizes for free; fades with whole-window
+  alpha, capped at 254 so Chromium apps under it keep drawing) showing the
+  app live: Windows.Graphics.Capture of the app window, shrunk on the GPU
+  with mipmaps (Direct3D 11) so only a ~100 px picture is read back per
+  frame. The pill and toast are a small transparent window of their own.
+  Without the capture (Windows 10, where it would add a yellow border), the
+  screen under the app is photographed once a second, only while it's in front.
   Lines in (`show|...`, `close|id`, `quit`), lines out (`ready`,
   `a|id|answer`). `limit.ps1` is the same window in PowerShell, one process
   per popup, used until the shield is built or if it can't be. The blur
@@ -270,6 +281,9 @@ Nook contributors).
   builds on your PC (with the C# compiler that comes with Windows) and keeps
   ready while you have limits. Popups show in about 0.1 s, follow their
   window within a few milliseconds, and use about half the memory of before.
+- Live blur (Windows 11): the app keeps moving under the frosted glass, like
+  on a Mac. Resizing a window by its edges is smooth, with the blur glued to
+  it, and switching apps never shows another app's picture in the blur.
 - Instant: Screen Time is now told by Windows the moment you switch apps or
   browser tabs instead of checking every second. The popup shows about a
   third of a second after a limited app or site comes up, and goes away

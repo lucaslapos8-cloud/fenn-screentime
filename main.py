@@ -2111,7 +2111,7 @@ def scan_stamp():
     out = {}
     try:
         for name in os.listdir(HERE):
-            if name.endswith((".py", ".ps1")):
+            if name.endswith((".py", ".ps1", ".cs", ".xaml")):
                 try:
                     out[name] = os.path.getmtime(os.path.join(HERE, name))
                 except OSError:

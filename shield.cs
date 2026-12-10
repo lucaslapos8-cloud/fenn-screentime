@@ -1,9 +1,8 @@
 // Screen Time's native shield: the "Time Limit" popups as one resident
 // program. main.py compiles this file on the user's PC with the C# compiler
 // that ships with Windows (.NET Framework 4, C# 5) and keeps it running while
-// limits are set, so a popup is a window that's ready at once instead of a
-// PowerShell script starting up. limit.ps1 does the same in PowerShell and is
-// the fallback when this can't be built.
+// limits are set, so a popup is a window that's ready at once. limit.ps1 does
+// the same in PowerShell and is the fallback when this can't be built.
 //
 // Talks line by line:
 //   in:  show|<id>|<kind>|<accent>|<theme>|<hwnd>|<seconds>|<page 0/1>|<base64 utf-8 app name>
@@ -11,18 +10,27 @@
 //   out: ready             a|<id>|<answer>
 // Kinds: ask, strict, save, again, toast. Answers: ok, ignore:more1,
 // ignore:remind15, ignore:today, close, exit (went away without an answer).
-// --parent <pid>: ends with the plugin.
+// --parent <pid>: ends with the plugin. --xaml <file>: the window.
 //
-// The glass: Windows can't blur another program's window for us, so what's
-// under a popup is photographed (already shrunk), saturated, blurred by WPF
-// and shown inside the card / over the window. Popups follow their window
-// through WinEvents (moved, resized, shown, hidden, minimized) at once.
+// Each popup is two windows owned by the app (above it, hidden with it):
+//   - the glass: an ordinary window exactly over the app (or a browser's page),
+//     showing the app live, blurred and dimmed, with the card on top. Ordinary
+//     (not per-pixel transparent) so it resizes and redraws for free; it fades
+//     with a whole-window alpha.
+//   - the pill: a small transparent window for the "save your work" pill and
+//     the 5-minutes toast; clicks around it reach the app.
+// The live picture comes from Windows.Graphics.Capture: the app window itself
+// (even when covered), shrunk on the GPU (mipmaps) so only a tiny image is
+// read back. Without it (Windows 10 shows a yellow border, or it fails) the
+// screen under the app is photographed once a second while the app is in front.
+// Windows tells us (WinEvents) when the app moves, resizes or minimizes.
 
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text;
 using System.Threading;
 using System.Windows;
@@ -35,11 +43,15 @@ using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using Drawing = System.Drawing;
+using WGC = Windows.Graphics.Capture;
+using WDX = Windows.Graphics.DirectX;
 
 static class Native {
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint flags);
     [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
     [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr h, int i, int v);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
@@ -47,11 +59,29 @@ static class Native {
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr h, uint key, byte alpha, uint flags);
+    [DllImport("user32.dll")] public static extern int SetWindowRgn(IntPtr h, IntPtr rgn, bool redraw);
+    [DllImport("gdi32.dll")] public static extern IntPtr CreateRectRgn(int l, int t, int r, int b);
+    [DllImport("gdi32.dll")] public static extern IntPtr CreateRoundRectRgn(int l, int t, int r, int b, int w, int h);
+    [DllImport("gdi32.dll")] public static extern int CombineRgn(IntPtr dst, IntPtr a, IntPtr b, int mode);
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT r, int size);
+    [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int v, int size);
     [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr h);
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+    [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT p, uint flags);
+    [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr mon, int type, out uint dpiX, out uint dpiY);
+    // The scale of the screen a rectangle is on (1.25 at 125%).
+    public static double ScaleAt(Drawing.Rectangle r) {
+        try {
+            POINT p; p.X = r.X + r.Width / 2; p.Y = r.Y + r.Height / 2;
+            uint x, y;
+            if (GetDpiForMonitor(MonitorFromPoint(p, 2), 0, out x, out y) == 0 && x > 0) return x / 96.0;
+        } catch { }
+        return 1.0;
+    }
     [DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr h, uint affinity);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     public delegate bool EnumProc(IntPtr h, IntPtr l);
@@ -102,6 +132,159 @@ static class Native {
     }
 }
 
+// ---- live capture: Windows.Graphics.Capture + Direct3D 11, shrunk on the GPU
+[ComImport, Guid("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IGraphicsCaptureItemInterop {
+    IntPtr CreateForWindow(IntPtr window, [In] ref Guid iid);
+    IntPtr CreateForMonitor(IntPtr monitor, [In] ref Guid iid);
+}
+[ComImport, Guid("A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IDirect3DDxgiInterfaceAccess {
+    IntPtr GetInterface([In] ref Guid iid);
+}
+[StructLayout(LayoutKind.Sequential)] struct TEX2D {
+    public uint Width, Height, MipLevels, ArraySize, Format, SampleCount, SampleQuality, Usage, BindFlags, CPUAccessFlags, MiscFlags;
+}
+[StructLayout(LayoutKind.Sequential)] struct MAPPED { public IntPtr pData; public uint RowPitch, DepthPitch; }
+
+// One captured picture of the app window: small BGRA pixels; Scale = small pixels per screen pixel.
+class Frame { public byte[] Px; public int W, H; public double Scale; }
+
+static class Gpu {
+    [DllImport("d3d11.dll")] static extern int D3D11CreateDevice(IntPtr adapter, int driverType, IntPtr software, uint flags, IntPtr levels, uint nLevels, uint sdk, out IntPtr device, out int level, out IntPtr context);
+    [DllImport("d3d11.dll")] static extern int CreateDirect3D11DeviceFromDXGIDevice(IntPtr dxgiDevice, out IntPtr inspectable);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CreateTexture2DFn(IntPtr self, ref TEX2D d, IntPtr init, out IntPtr tex);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CreateSRVFn(IntPtr self, IntPtr res, IntPtr desc, out IntPtr srv);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void CopySubFn(IntPtr self, IntPtr dst, uint dstSub, uint x, uint y, uint z, IntPtr src, uint srcSub, IntPtr box);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int MapFn(IntPtr self, IntPtr res, uint sub, uint type, uint flags, out MAPPED m);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void UnmapFn(IntPtr self, IntPtr res, uint sub);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void GenMipsFn(IntPtr self, IntPtr srv);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void GetDescFn(IntPtr self, out TEX2D d);
+    static T Fn<T>(IntPtr obj, int i) where T : class {
+        IntPtr vt = Marshal.ReadIntPtr(obj);
+        return Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(vt, i * IntPtr.Size), typeof(T)) as T;
+    }
+
+    static IntPtr dev, ctx;
+    static WDX.Direct3D11.IDirect3DDevice d3d;
+    static bool tried, ok;
+    public static readonly object Lock = new object();   // the device context is used by one capture at a time
+
+    public static bool Init() {
+        if (tried) return ok;
+        tried = true;
+        try {
+            int lvl;
+            if (D3D11CreateDevice(IntPtr.Zero, 1, IntPtr.Zero, 0x20, IntPtr.Zero, 0, 7, out dev, out lvl, out ctx) != 0) return false;
+            Guid dxgiId = new Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
+            IntPtr dxgi;
+            if (Marshal.QueryInterface(dev, ref dxgiId, out dxgi) != 0) return false;
+            IntPtr insp;
+            int hr = CreateDirect3D11DeviceFromDXGIDevice(dxgi, out insp);
+            Marshal.Release(dxgi);
+            if (hr != 0) return false;
+            d3d = (WDX.Direct3D11.IDirect3DDevice)Marshal.GetObjectForIUnknown(insp);
+            Marshal.Release(insp);
+            ok = WGC.GraphicsCaptureSession.IsSupported();
+        } catch (Exception e) {
+            Console.Error.WriteLine("gpu: " + e.Message);
+            ok = false;
+        }
+        return ok;
+    }
+
+    public class Capture : IDisposable {
+        WGC.GraphicsCaptureItem item;
+        WGC.Direct3D11CaptureFramePool pool;
+        WGC.GraphicsCaptureSession session;
+        Windows.Graphics.SizeInt32 size;
+        IntPtr mipTex, mipSrv, staging;
+        uint texW, texH, level, smallW, smallH;
+        Action<Frame> onFrame;
+        bool closed;
+
+        // Throws when the window can't be captured without a border (Windows 10) or at all.
+        public Capture(IntPtr hwnd, Action<Frame> onFrame) {
+            this.onFrame = onFrame;
+            var interop = (IGraphicsCaptureItemInterop)WindowsRuntimeMarshal.GetActivationFactory(typeof(WGC.GraphicsCaptureItem));
+            Guid itemId = new Guid("79C3F95B-31F7-4EC2-A464-632EF5D30760");
+            IntPtr p = interop.CreateForWindow(hwnd, ref itemId);
+            item = (WGC.GraphicsCaptureItem)Marshal.GetObjectForIUnknown(p);
+            Marshal.Release(p);
+            size = item.Size;
+            pool = WGC.Direct3D11CaptureFramePool.CreateFreeThreaded(d3d, WDX.DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, size);
+            session = pool.CreateCaptureSession(item);
+            session.IsBorderRequired = false;            // Windows 11; throws on 10 -> photographs instead
+            try { session.IsCursorCaptureEnabled = false; } catch { }
+            pool.FrameArrived += OnFrame;
+            session.StartCapture();
+        }
+
+        void OnFrame(WGC.Direct3D11CaptureFramePool p, object o) {
+            try {
+                Frame f = null;
+                using (var frame = p.TryGetNextFrame()) {
+                    if (frame == null || closed) return;
+                    var cs = frame.ContentSize;
+                    lock (Lock) {
+                        var access = (IDirect3DDxgiInterfaceAccess)(object)frame.Surface;
+                        Guid texId = new Guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
+                        IntPtr tex = access.GetInterface(ref texId);
+                        try {
+                            TEX2D d; Fn<GetDescFn>(tex, 10)(tex, out d);
+                            if (mipTex == IntPtr.Zero || d.Width != texW || d.Height != texH) Setup(d.Width, d.Height);
+                            Fn<CopySubFn>(ctx, 46)(ctx, mipTex, 0, 0, 0, 0, tex, 0, IntPtr.Zero);
+                            Fn<GenMipsFn>(ctx, 54)(ctx, mipSrv);
+                            Fn<CopySubFn>(ctx, 46)(ctx, staging, 0, 0, 0, 0, mipTex, level, IntPtr.Zero);
+                            MAPPED m;
+                            if (Fn<MapFn>(ctx, 14)(ctx, staging, 0, 1, 0, out m) == 0) {
+                                f = new Frame();
+                                f.W = (int)smallW; f.H = (int)smallH; f.Scale = smallW / (double)texW;
+                                f.Px = new byte[smallW * smallH * 4];
+                                for (int y = 0; y < smallH; y++)
+                                    Marshal.Copy(new IntPtr(m.pData.ToInt64() + y * m.RowPitch), f.Px, (int)(y * smallW * 4), (int)smallW * 4);
+                                Fn<UnmapFn>(ctx, 15)(ctx, staging, 0);
+                            }
+                        } finally { Marshal.Release(tex); }
+                    }
+                    if (cs.Width != size.Width || cs.Height != size.Height) {   // the window was resized
+                        size = cs;
+                        pool.Recreate(d3d, WDX.DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, size);
+                    }
+                }
+                if (f != null && !closed) onFrame(f);
+            } catch (Exception e) { Console.Error.WriteLine("frame: " + e.Message); }
+        }
+
+        void Setup(uint w, uint h) {   // a texture with mipmaps the GPU shrinks the frame into, and a tiny readable one
+            Free();
+            texW = w; texH = h;
+            var d = new TEX2D { Width = w, Height = h, MipLevels = 0, ArraySize = 1, Format = 87, SampleCount = 1, BindFlags = 0x8 | 0x20, MiscFlags = 0x1 };
+            Fn<CreateTexture2DFn>(dev, 5)(dev, ref d, IntPtr.Zero, out mipTex);
+            Fn<CreateSRVFn>(dev, 7)(dev, mipTex, IntPtr.Zero, out mipSrv);
+            level = 0; uint lw = w, lh = h;
+            while (lw > Math.Max(1u, w / 16) && lh > 8) { lw = Math.Max(1, lw / 2); lh = Math.Max(1, lh / 2); level++; }
+            smallW = lw; smallH = lh;
+            var s = new TEX2D { Width = lw, Height = lh, MipLevels = 1, ArraySize = 1, Format = 87, SampleCount = 1, Usage = 3, CPUAccessFlags = 0x20000 };
+            Fn<CreateTexture2DFn>(dev, 5)(dev, ref s, IntPtr.Zero, out staging);
+        }
+
+        void Free() {
+            if (mipSrv != IntPtr.Zero) Marshal.Release(mipSrv);
+            if (mipTex != IntPtr.Zero) Marshal.Release(mipTex);
+            if (staging != IntPtr.Zero) Marshal.Release(staging);
+            mipSrv = mipTex = staging = IntPtr.Zero;
+        }
+
+        public void Dispose() {
+            closed = true;
+            try { session.Dispose(); } catch { }
+            try { pool.Dispose(); } catch { }
+            lock (Lock) { Free(); }
+        }
+    }
+}
+
 class Popup {
     public int Id;
     public string Kind, App, Accent;
@@ -109,37 +292,44 @@ class Popup {
     public IntPtr Hwnd;
     public uint Pid;
     public int Seconds;
-    public Window Win;
 
-    Drawing.Rectangle tgt;
+    Drawing.Rectangle tgt, frameRect;
     bool square, paged;
     int pageTop;
     string uiaKey = "";
     int[] uiaInset;
-    int shotW, shotH;
     double dip = 1.0;
     Rect area;
-    bool hasArea;
-    bool answered;
+    bool hasArea, answered, closing, extraUsed, shooting, refitQueued, framePending;
     int left;
     string step = "";
-    bool extraUsed;
-    bool shooting;
-    bool refitQueued;
-    DateTime nextShot = DateTime.Now.AddSeconds(1);
-    DateTime nextPoll = DateTime.Now;
-    DispatcherTimer timer, follow;
+    DateTime nextShot = DateTime.Now, nextPoll = DateTime.Now;
+    DispatcherTimer timer, follow, fader;
     IntPtr[] hooks = new IntPtr[0];
-    const int PAD = 60;   // pixels photographed around the window, so its blur doesn't fade at the edges
+    const int PAD = 60;    // screen pixels of picture around the window, so the blur doesn't fade at its edges
+    const int SHADOW = 40; // room around the pill for its shadow
 
-    Grid Root, BlurHost;
-    Rectangle Dim;
-    Image Backdrop, WinBlur;
+    Gpu.Capture cap;
+    Frame latest, frame;
+    WriteableBitmap live;
+    int shotW, shotH;      // the window size the current picture was made for
+
+    // the glass window (ordinary) and the pill window (transparent)
+    Window Glass, PillWin;
+    Grid Root, PRoot;
+    Image WinBlur, Backdrop, PBackdrop;
     Border Card, Pill;
     ScaleTransform CardScale, CardSize, PillScale;
     TextBlock Msg, Count, PillText;
     StackPanel Main, SheetBox;
     Button BtnA, BtnB, PillBtn;
+    bool glassOn, pillOn;   // which of the two should be on screen
+    double glassAlpha;      // 0..1, the glass window's fade
+    double fadeTo;
+    EventHandler fadeDone;
+    Drawing.Rectangle pillRect;
+
+    public static string Xaml;   // the window, with {ACCENT}-style colour slots
 
     // ---- where: exactly over the app's window (pixels); a preview has no app
     bool GetTarget(out Drawing.Rectangle result) {
@@ -147,83 +337,118 @@ class Popup {
         if (Hwnd == IntPtr.Zero) return false;
         if (!Native.IsWindowVisible(Hwnd) || Native.IsIconic(Hwnd)) return false;
         Native.RECT r;
-        // DWMWA_EXTENDED_FRAME_BOUNDS: the frame you see (GetWindowRect adds an invisible border)
+        // DWMWA_EXTENDED_FRAME_BOUNDS: the frame you see (and what the capture shows)
         if (Native.DwmGetWindowAttribute(Hwnd, 9, out r, 16) != 0) {
             if (!Native.GetWindowRect(Hwnd, out r)) return false;
         }
         if (r.R - r.L < 200 || r.B - r.T < 160) return false;
-        Drawing.Rectangle frame = new Drawing.Rectangle(r.L, r.T, r.R - r.L, r.B - r.T);
-        Drawing.Rectangle mon = System.Windows.Forms.Screen.FromRectangle(frame).Bounds;
-        square = Native.IsZoomed(Hwnd) || (frame.Width >= mon.Width && frame.Height >= mon.Height);
+        Drawing.Rectangle fr = new Drawing.Rectangle(r.L, r.T, r.R - r.L, r.B - r.T);
+        frameRect = fr;
+        Drawing.Rectangle mon = System.Windows.Forms.Screen.FromRectangle(fr).Bounds;
+        square = Native.IsZoomed(Hwnd) || (fr.Width >= mon.Width && fr.Height >= mon.Height);
         paged = false;
         if (Page) {
             Drawing.Rectangle pg;
-            if (GetPageRect(frame, out pg)) {
+            if (GetPageRect(fr, out pg)) {
                 paged = true;
-                pageTop = pg.Y - frame.Y;      // remembered: while the browser swaps its page window the popup stays put
+                pageTop = pg.Y - fr.Y;      // remembered: while the browser swaps its page window the popup stays put
                 result = pg;
                 return true;
             }
             if (pageTop > 0) {
                 paged = true;
-                result = new Drawing.Rectangle(frame.X, frame.Y + pageTop, frame.Width, frame.Height - pageTop);
+                result = new Drawing.Rectangle(fr.X, fr.Y + pageTop, fr.Width, fr.Height - pageTop);
                 return true;
             }
         }
-        result = frame;
+        result = fr;
         return true;
     }
 
     // The page of a browser window: Chromium's page child window, otherwise
     // (Firefox) the web document as UI Automation sees it, cached per window size.
-    bool GetPageRect(Drawing.Rectangle frame, out Drawing.Rectangle result) {
+    bool GetPageRect(Drawing.Rectangle fr, out Drawing.Rectangle result) {
         result = Drawing.Rectangle.Empty;
         Native.RECT c = Native.PageRect(Hwnd);
         if (c.R - c.L < 200 || c.B - c.T < 120) {
-            string key = frame.Width + "x" + frame.Height;
+            string key = fr.Width + "x" + fr.Height;
             if (uiaKey != key) {
                 uiaKey = key; uiaInset = null;
-                try { uiaInset = UiaInset(frame); } catch { }
+                try { uiaInset = UiaInset(fr); } catch { }
             }
             if (uiaInset == null) return false;
-            c.L = frame.X + uiaInset[0]; c.T = frame.Y + uiaInset[1];
-            c.R = frame.Right - uiaInset[2]; c.B = frame.Bottom - uiaInset[3];
+            c.L = fr.X + uiaInset[0]; c.T = fr.Y + uiaInset[1];
+            c.R = fr.Right - uiaInset[2]; c.B = fr.Bottom - uiaInset[3];
         }
-        c.L = Math.Max(c.L, frame.X); c.R = Math.Min(c.R, frame.Right); c.B = Math.Min(c.B, frame.Bottom);
-        if (c.T < frame.Y + 24 || c.T > frame.Y + frame.Height / 2) return false;
-        if (c.R - c.L < frame.Width / 2 || c.B - c.T < 120) return false;
+        c.L = Math.Max(c.L, fr.X); c.R = Math.Min(c.R, fr.Right); c.B = Math.Min(c.B, fr.Bottom);
+        if (c.T < fr.Y + 24 || c.T > fr.Y + fr.Height / 2) return false;
+        if (c.R - c.L < fr.Width / 2 || c.B - c.T < 120) return false;
         // only the top stops at the toolbar: some browsers frame the page with a
         // few pixels of border, which would stay sharp at the sides and bottom
-        result = new Drawing.Rectangle(frame.X, c.T, frame.Width, frame.Bottom - c.T);
+        result = new Drawing.Rectangle(fr.X, c.T, fr.Width, fr.Bottom - c.T);
         return true;
     }
 
-    int[] UiaInset(Drawing.Rectangle frame) {
+    int[] UiaInset(Drawing.Rectangle fr) {
         var root = System.Windows.Automation.AutomationElement.FromHandle(Hwnd);
         var cond = new System.Windows.Automation.PropertyCondition(
             System.Windows.Automation.AutomationElement.ControlTypeProperty, System.Windows.Automation.ControlType.Document);
         var doc = root.FindFirst(System.Windows.Automation.TreeScope.Descendants, cond);
         if (doc == null) return null;
         Rect b = doc.Current.BoundingRectangle;
-        return new int[] { (int)b.Left - frame.X, (int)b.Top - frame.Y, frame.Right - (int)b.Right, frame.Bottom - (int)b.Bottom };
+        return new int[] { (int)b.Left - fr.X, (int)b.Top - fr.Y, fr.Right - (int)b.Right, fr.Bottom - (int)b.Bottom };
     }
 
-    // ---- the backdrop: a small, saturated photo of what's under the popup
-    BitmapSource GetBackdrop(int div, int pad) {
+    // ---- the picture: the app (plus a margin) small, saturated ~70% like macOS vibrancy
+    const float SAT = 1.7f;
+    static readonly float LR = 0.3086f * (1 - SAT), LG = 0.6094f * (1 - SAT), LB = 0.0820f * (1 - SAT);
+
+    // From the live capture: the window part under the popup plus PAD, edges repeated outward.
+    void Compose() {
+        Frame f = frame;
+        if (f == null || closing) return;
+        double k = f.Scale;
+        int ow = Math.Max(1, (int)Math.Ceiling((tgt.Width + 2 * PAD) * k)), oh = Math.Max(1, (int)Math.Ceiling((tgt.Height + 2 * PAD) * k));
+        if (live == null || live.PixelWidth != ow || live.PixelHeight != oh) {
+            live = new WriteableBitmap(ow, oh, 96, 96, PixelFormats.Bgra32, null);
+            WinBlur.Source = live; Backdrop.Source = live; PBackdrop.Source = live;
+        }
+        byte[] o = new byte[ow * oh * 4];
+        byte[] src = f.Px;
+        for (int oy = 0; oy < oh; oy++) {
+            int sy = (int)((tgt.Y - PAD - frameRect.Y + (oy + 0.5) / k) * k);
+            if (sy < 0) sy = 0; else if (sy >= f.H) sy = f.H - 1;
+            for (int ox = 0; ox < ow; ox++) {
+                int sx = (int)((tgt.X - PAD - frameRect.X + (ox + 0.5) / k) * k);
+                if (sx < 0) sx = 0; else if (sx >= f.W) sx = f.W - 1;
+                int si = (sy * f.W + sx) * 4, di = (oy * ow + ox) * 4;
+                float b = src[si], g = src[si + 1], r = src[si + 2];
+                float nr = r * (LR + SAT) + g * LG + b * LB, ng = r * LR + g * (LG + SAT) + b * LB, nb = r * LR + g * LG + b * (LB + SAT);
+                o[di] = (byte)(nb < 0 ? 0 : nb > 255 ? 255 : nb);
+                o[di + 1] = (byte)(ng < 0 ? 0 : ng > 255 ? 255 : ng);
+                o[di + 2] = (byte)(nr < 0 ? 0 : nr > 255 ? 255 : nr);
+                o[di + 3] = 255;
+            }
+        }
+        live.WritePixels(new Int32Rect(0, 0, ow, oh), o, ow * 4, 0);
+        shotW = tgt.Width; shotH = tgt.Height;
+        SizeGlass();
+    }
+
+    // Without the live capture: the screen under the app, photographed (div: how much smaller).
+    BitmapSource Photograph(int div, int pad) {
         try {
             var want = new Drawing.Rectangle(tgt.X - pad, tgt.Y - pad, tgt.Width + 2 * pad, tgt.Height + 2 * pad);
             var got = Drawing.Rectangle.Intersect(want, System.Windows.Forms.SystemInformation.VirtualScreen);
             if (got.Width <= 0 || got.Height <= 0) return null;
             int cw = Math.Max(1, got.Width / div), ch = Math.Max(1, got.Height / div);
             IntPtr hb = Native.Snap(got.X, got.Y, got.Width, got.Height, cw, ch);
-            Drawing.Image cap = Drawing.Image.FromHbitmap(hb);
+            Drawing.Image capImg = Drawing.Image.FromHbitmap(hb);
             Native.DeleteObject(hb);
-            // lift the colours ~70% like macOS vibrancy
-            float sat = 1.7f, lr = 0.3086f * (1 - sat), lg = 0.6094f * (1 - sat), lb = 0.0820f * (1 - sat);
             var cm = new Drawing.Imaging.ColorMatrix(new float[][] {
-                new float[] { lr + sat, lr, lr, 0, 0 },
-                new float[] { lg, lg + sat, lg, 0, 0 },
-                new float[] { lb, lb, lb + sat, 0, 0 },
+                new float[] { LR + SAT, LR, LR, 0, 0 },
+                new float[] { LG, LG + SAT, LG, 0, 0 },
+                new float[] { LB, LB, LB + SAT, 0, 0 },
                 new float[] { 0, 0, 0, 1, 0 },
                 new float[] { 0, 0, 0, 0, 1 } });
             var ia = new Drawing.Imaging.ImageAttributes();
@@ -233,39 +458,49 @@ class Popup {
             using (var g = Drawing.Graphics.FromImage(small)) {
                 g.InterpolationMode = Drawing.Drawing2D.InterpolationMode.HighQualityBilinear;
                 double k = sw / (double)want.Width;
-                if (got.Width != want.Width || got.Height != want.Height) {
-                    // a maximized or fullscreen window's margin is off the screen:
-                    // fill it with the picture stretched, then the real pixels on top
-                    g.DrawImage(cap, new Drawing.Rectangle(0, 0, sw, sh), 0, 0, cap.Width, cap.Height, Drawing.GraphicsUnit.Pixel, ia);
-                }
+                if (got.Width != want.Width || got.Height != want.Height)   // off-screen margin: the picture stretched
+                    g.DrawImage(capImg, new Drawing.Rectangle(0, 0, sw, sh), 0, 0, capImg.Width, capImg.Height, Drawing.GraphicsUnit.Pixel, ia);
                 var dest = new Drawing.Rectangle((int)((got.X - want.X) * k), (int)((got.Y - want.Y) * k),
                     Math.Max(1, (int)Math.Ceiling(got.Width * k)), Math.Max(1, (int)Math.Ceiling(got.Height * k)));
-                g.DrawImage(cap, dest, 0, 0, cap.Width, cap.Height, Drawing.GraphicsUnit.Pixel, ia);
+                g.DrawImage(capImg, dest, 0, 0, capImg.Width, capImg.Height, Drawing.GraphicsUnit.Pixel, ia);
             }
-            ia.Dispose(); cap.Dispose();
+            ia.Dispose(); capImg.Dispose();
             IntPtr hb2 = small.GetHbitmap();
-            BitmapSource src = Imaging.CreateBitmapSourceFromHBitmap(hb2, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+            BitmapSource bs = Imaging.CreateBitmapSourceFromHBitmap(hb2, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
             Native.DeleteObject(hb2);
             small.Dispose();
-            src.Freeze();
-            return src;
+            bs.Freeze();
+            return bs;
         } catch { return null; }
     }
 
-    public static string Xaml;   // the window, with {ACCENT}-style colour slots
-
-    public void Open() {
-        Drawing.Rectangle t;
-        Preview = !GetTarget(out t);
-        if (Preview) {
-            var wa = System.Windows.Forms.Screen.PrimaryScreen.WorkingArea;
-            int pw = Math.Min(wa.Width, (int)(wa.Width * 0.6)), ph = Math.Min(wa.Height, (int)(wa.Height * 0.66));
-            t = new Drawing.Rectangle(wa.X + (wa.Width - pw) / 2, wa.Y + (wa.Height - ph) / 2, pw, ph);
-        }
-        tgt = t;
+    void UsePhoto(BitmapSource bs) {
+        if (bs == null) return;
+        WinBlur.Source = bs; Backdrop.Source = bs; PBackdrop.Source = bs;
         shotW = tgt.Width; shotH = tgt.Height;
-        BitmapSource shot = GetBackdrop(12, 0), haze = GetBackdrop(20, PAD);
+        SizeGlass();
+    }
 
+    // The app is in front (or one of our windows is): only then is the screen under it the app.
+    bool AppInFront() {
+        IntPtr fg = Native.GetForegroundWindow();
+        if (fg == IntPtr.Zero) return false;
+        IntPtr root = Native.GetAncestor(fg, 3);   // GA_ROOTOWNER: our popups count as the app
+        return root == Hwnd || fg == Hwnd;
+    }
+
+    void OnFrame(Frame f) {   // capture thread: keep the newest, draw it once WPF is free
+        latest = f;
+        if (framePending) return;
+        framePending = true;
+        Glass.Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(delegate {
+            framePending = false;
+            frame = latest;
+            Compose();
+        }));
+    }
+
+    Window Make(bool glass) {
         var colors = new Dictionary<string, string>();
         colors["ACCENT"] = Accent;
         colors["TINT"] = Dark ? "#C71C1C1E" : "#D1F4F4F7";
@@ -279,60 +514,110 @@ class Popup {
         colors["VEIL"] = Dark ? "#47000000" : "#40FFFFFF";
         string xaml = Xaml;
         foreach (var kv in colors) xaml = xaml.Replace("{" + kv.Key + "}", kv.Value);
-        Win = (Window)XamlReader.Parse(xaml);
-        Root = (Grid)N("Root"); BlurHost = (Grid)N("BlurHost"); Dim = (Rectangle)N("Dim");
-        Backdrop = (Image)N("Backdrop"); WinBlur = (Image)N("WinBlur");
-        Card = (Border)N("Card"); Pill = (Border)N("Pill");
-        CardScale = (ScaleTransform)N("CardScale"); CardSize = (ScaleTransform)N("CardSize"); PillScale = (ScaleTransform)N("PillScale");
-        Msg = (TextBlock)N("Msg"); Count = (TextBlock)N("Count"); PillText = (TextBlock)N("PillText");
-        Main = (StackPanel)N("Main"); SheetBox = (StackPanel)N("SheetBox");
-        BtnA = (Button)N("BtnA"); BtnB = (Button)N("BtnB"); PillBtn = (Button)N("PillBtn");
-        if (shot != null) Backdrop.Source = shot;
-        if (haze != null) WinBlur.Source = haze;
+        if (glass)   // an ordinary window: resizes and redraws for free
+            xaml = xaml.Replace("AllowsTransparency=\"True\" Background=\"Transparent\"",
+                                "AllowsTransparency=\"False\" Background=\"" + (Dark ? "#FF26262A" : "#FFE6E6EA") + "\"");
+        var w = (Window)XamlReader.Parse(xaml);
+        w.ShowActivated = glass && Kind != "toast";
+        w.WindowStartupLocation = WindowStartupLocation.Manual;
+        if (!Preview) { new WindowInteropHelper(w).Owner = Hwnd; w.Topmost = false; }   // above the app, hidden with it
+        return w;
+    }
+
+    public void Open() {
+        Drawing.Rectangle t;
+        Preview = !GetTarget(out t);
+        if (Preview) {
+            var wa = System.Windows.Forms.Screen.PrimaryScreen.WorkingArea;
+            int pw = Math.Min(wa.Width, (int)(wa.Width * 0.6)), ph = Math.Min(wa.Height, (int)(wa.Height * 0.66));
+            t = new Drawing.Rectangle(wa.X + (wa.Width - pw) / 2, wa.Y + (wa.Height - ph) / 2, pw, ph);
+            frameRect = t;
+        }
+        tgt = t;
+        dip = Native.ScaleAt(tgt);   // known now: the toast never opens the glass window
+
+        Glass = Make(true);
+        Root = (Grid)Glass.FindName("Root");
+        WinBlur = (Image)Glass.FindName("WinBlur"); Backdrop = (Image)Glass.FindName("Backdrop");
+        ((FrameworkElement)Glass.FindName("Pill")).Visibility = Visibility.Collapsed;
+        var dim = (Rectangle)Glass.FindName("Dim"); dim.Opacity = 1;   // the whole window fades instead
+        WinBlur.Opacity = 1;
+        Card = (Border)Glass.FindName("Card");
+        CardScale = (ScaleTransform)Glass.FindName("CardScale"); CardSize = (ScaleTransform)Glass.FindName("CardSize");
+        Msg = (TextBlock)Glass.FindName("Msg"); Count = (TextBlock)Glass.FindName("Count");
+        Main = (StackPanel)Glass.FindName("Main"); SheetBox = (StackPanel)Glass.FindName("SheetBox");
+        BtnA = (Button)Glass.FindName("BtnA"); BtnB = (Button)Glass.FindName("BtnB");
+
+        PillWin = Make(false);
+        PRoot = (Grid)PillWin.FindName("Root");
+        PBackdrop = (Image)PillWin.FindName("Backdrop");
+        foreach (string n in new string[] { "Card", "Dim", "BlurHost" })
+            ((FrameworkElement)PillWin.FindName(n)).Visibility = Visibility.Collapsed;
+        Pill = (Border)PillWin.FindName("Pill");
+        PillScale = (ScaleTransform)PillWin.FindName("PillScale");
+        PillText = (TextBlock)PillWin.FindName("PillText"); PillBtn = (Button)PillWin.FindName("PillBtn");
+        PillWin.SizeToContent = SizeToContent.Manual;
 
         left = Seconds;
         timer = new DispatcherTimer(); timer.Interval = TimeSpan.FromSeconds(1); timer.Tick += OnTimer;
         BtnA.Click += delegate { OnA(); };
         BtnB.Click += delegate { OnB(); };
-        ((Button)N("Cancel")).Click += delegate { SheetBox.Visibility = Visibility.Collapsed; Main.Visibility = Visibility.Visible; Center(); Pop(Card, CardScale, 0.96, 0.6, 320); };
-        ((Button)N("More1")).Click += delegate { Finish("ignore:more1"); };
-        ((Button)N("Remind")).Click += delegate { Finish("ignore:remind15"); };
-        ((Button)N("Today")).Click += delegate { Finish("ignore:today"); };
+        ((Button)Glass.FindName("Cancel")).Click += delegate { SheetBox.Visibility = Visibility.Collapsed; Main.Visibility = Visibility.Visible; Center(); Pop(Card, CardScale, 0.96, 0.6, 320); };
+        ((Button)Glass.FindName("More1")).Click += delegate { Finish("ignore:more1"); };
+        ((Button)Glass.FindName("Remind")).Click += delegate { Finish("ignore:remind15"); };
+        ((Button)Glass.FindName("Today")).Click += delegate { Finish("ignore:today"); };
         PillBtn.Click += delegate { Finish("close"); };
-        Win.KeyDown += delegate(object s, System.Windows.Input.KeyEventArgs e) {
+        Glass.KeyDown += delegate(object s, System.Windows.Input.KeyEventArgs e) {
             if (e.Key == System.Windows.Input.Key.Return && step == "ask") Finish("ok");
             if (e.Key == System.Windows.Input.Key.Escape && SheetBox.Visibility == Visibility.Visible) {
                 SheetBox.Visibility = Visibility.Collapsed; Main.Visibility = Visibility.Visible; Center();
             }
         };
-        Win.Closed += delegate {
-            if (!answered) { answered = true; Program.Answer(Id, "exit"); }
-            Cleanup();
+        Glass.Closed += delegate { Close(); };
+        PillWin.Closed += delegate { Close(); };
+        Glass.SourceInitialized += delegate {
+            IntPtr h = new WindowInteropHelper(Glass).Handle;
+            int ex = Native.GetWindowLong(h, -20);
+            Native.SetWindowLong(h, -20, ex | 0x80000 | 0x80);           // LAYERED (whole-window alpha only), TOOLWINDOW
+            Native.SetLayeredWindowAttributes(h, 0, 0, 2);               // starts invisible, fades in
+            int none = unchecked((int)0xFFFFFFFE);
+            Native.DwmSetWindowAttribute(h, 34, ref none, 4);            // no window border
+            FitGlass();
         };
-        Win.SourceInitialized += delegate {
-            IntPtr h = new WindowInteropHelper(Win).Handle;
-            if (Kind == "toast") {  // no buttons: every click goes to the app underneath
-                int ex = Native.GetWindowLong(h, -20);
-                Native.SetWindowLong(h, -20, ex | 0x20 | 0x08000000 | 0x80);   // TRANSPARENT, NOACTIVATE, TOOLWINDOW
-            }
-            FitWindow();
+        PillWin.SourceInitialized += delegate {
+            IntPtr h = new WindowInteropHelper(PillWin).Handle;
+            int ex = Native.GetWindowLong(h, -20);
+            ex |= 0x80;                                                  // TOOLWINDOW
+            if (Kind == "toast") ex |= 0x20 | 0x08000000;                // no buttons: clicks go to the app; never activated
+            Native.SetWindowLong(h, -20, ex);
+            Native.SetWindowPos(h, Preview ? new IntPtr(-1) : IntPtr.Zero, pillRect.X, pillRect.Y, pillRect.Width, pillRect.Height,
+                                Preview ? 0x0010u : 0x0014u);   // exact pixels, whatever the screen's scale
         };
-        Win.DpiChanged += delegate { FitWindow(); };
-        Win.ContentRendered += delegate {
-            if (Kind != "toast") Native.SetForegroundWindow(new WindowInteropHelper(Win).Handle);
-            Begin();
-        };
-        if (Kind == "toast") Win.ShowActivated = false;
-        if (!Preview) {
-            new WindowInteropHelper(Win).Owner = Hwnd;   // above the app, hidden with it
-            Win.Topmost = false;
-            Watch();
-        }
-        follow = new DispatcherTimer(); follow.Interval = TimeSpan.FromMilliseconds(100); follow.Tick += OnFollow; follow.Start();
-        Win.Show();
-    }
+        Glass.DpiChanged += delegate { FitGlass(); };
 
-    object N(string name) { return Win.FindName(name); }
+        if (!Preview) {
+            Watch();
+            if (Gpu.Init()) {
+                try { cap = new Gpu.Capture(Hwnd, OnFrame); }
+                catch (Exception e) { Console.Error.WriteLine("capture: " + e.Message); cap = null; }
+            }
+        }
+        if (cap == null) UsePhoto(Photograph(16, PAD));   // until the first frame / without live capture
+        Place();
+
+        follow = new DispatcherTimer(); follow.Interval = TimeSpan.FromMilliseconds(100); follow.Tick += OnFollow; follow.Start();
+        fader = new DispatcherTimer(); fader.Interval = TimeSpan.FromMilliseconds(15); fader.Tick += OnFade;
+
+        if (Kind == "toast") {
+            Begin();   // shows the pill window
+        } else {
+            Glass.ContentRendered += delegate {
+                Native.SetForegroundWindow(new WindowInteropHelper(Glass).Handle);
+                Begin();
+            };
+            Glass.Show();
+        }
+    }
 
     // ---- told, not polling: Windows reports when the app's windows move, resize, show/hide or minimize
     void Watch() {
@@ -345,99 +630,124 @@ class Popup {
             Native.SetWinEventHook(0x0016, 0x0017, IntPtr.Zero, Program.WinEvent, pid, 0, 0) }; // minimized / restored
     }
 
-    public void Changed() {   // from a WinEvent: refit once, as soon as WPF can
+    public void Changed() {   // from a WinEvent (already on our thread): follow right now
         if (refitQueued) return;
         refitQueued = true;
-        Win.Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(delegate { refitQueued = false; Refit(); }));
+        Glass.Dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(delegate { refitQueued = false; Refit(); }));
     }
 
-    void Cleanup() {
+    // Both windows go; the answer is "exit" unless one was given.
+    void Close() {
+        if (closing) return;
+        closing = true;
+        if (!answered) { answered = true; Program.Answer(Id, "exit"); }
         foreach (IntPtr h in hooks) if (h != IntPtr.Zero) Native.UnhookWinEvent(h);
         hooks = new IntPtr[0];
         if (follow != null) follow.Stop();
         if (timer != null) timer.Stop();
+        if (fader != null) fader.Stop();
+        if (cap != null) { cap.Dispose(); cap = null; }
+        try { Glass.Close(); } catch { }
+        try { PillWin.Close(); } catch { }
         Program.Forget(this);
     }
 
-    public void Kill() {   // the plugin closed it (another tab, the limit answered elsewhere)
-        try { Win.Close(); } catch { }
-    }
+    public void Kill() { Close(); }   // the plugin closed it (another tab, the limit answered elsewhere)
 
-    // ---- layout: centre the card on the app's window, sized to it
-    void FitWindow() {
-        IntPtr h = new WindowInteropHelper(Win).Handle;
-        if (h == IntPtr.Zero) return;
+    // ---- layout
+    void FitGlass() {
+        IntPtr h = new WindowInteropHelper(Glass).Handle;
+        if (h == IntPtr.Zero) { dip = Native.ScaleAt(tgt); Place(); return; }   // no glass (the toast): the pill still follows
         IntPtr after = Preview ? new IntPtr(-1) : IntPtr.Zero;
         uint flags = Preview ? 0x0010u : 0x0014u;     // NOACTIVATE (+ NOZORDER when owned)
         Native.SetWindowPos(h, after, tgt.X, tgt.Y, tgt.Width, tgt.Height, flags);
         uint dpi = Native.GetDpiForWindow(h);
         if (dpi > 0) dip = dpi / 96.0;
+        Shape(h);
         Place();
+    }
+
+    // Rounded like the app's window (none when maximized); a browser page has square top corners.
+    void Shape(IntPtr h) {
+        int r = (int)Math.Round(8 * dip);
+        if (square) {
+            int pref = 1; Native.DwmSetWindowAttribute(h, 33, ref pref, 4);   // DWMWCP_DONOTROUND
+            Native.SetWindowRgn(h, IntPtr.Zero, true);
+        } else if (paged) {
+            int pref = 1; Native.DwmSetWindowAttribute(h, 33, ref pref, 4);
+            IntPtr a = Native.CreateRectRgn(0, 0, tgt.Width, tgt.Height - r);
+            IntPtr b = Native.CreateRoundRectRgn(0, 0, tgt.Width + 1, tgt.Height + 1, 2 * r, 2 * r);
+            Native.CombineRgn(a, a, b, 2);   // RGN_OR
+            Native.DeleteObject(b);
+            Native.SetWindowRgn(h, a, true);   // the window owns the region now
+        } else {
+            int pref = 2; Native.DwmSetWindowAttribute(h, 33, ref pref, 4);   // DWMWCP_ROUND, like the app
+            Native.SetWindowRgn(h, IntPtr.Zero, true);
+        }
     }
 
     void Place() {
         area = new Rect(0, 0, tgt.Width / dip, tgt.Height / dip); hasArea = true;
-        SizeGlass();
-        Geometry shape = Shape(area);
-        BlurHost.Clip = shape; Dim.Clip = shape;
         double fit = Math.Min(1.0, Math.Min((area.Width - 32) / 340.0, (area.Height - 32) / 400.0));
         fit = Math.Max(0.78, fit);   // a smaller window gets a smaller card, a big one the full size
         CardSize.ScaleX = fit; CardSize.ScaleY = fit;
+        if (cap != null && frame != null) Compose(); else SizeGlass();
         Center();
     }
 
-    Geometry Shape(Rect a) {
-        double rad = square ? 0.0 : 8.0 / dip;
-        var g = new GeometryGroup();
-        g.FillRule = FillRule.Nonzero;
-        g.Children.Add(new RectangleGeometry(a, rad, rad));
-        if (paged && rad > 0)   // the page's top corners are square (the toolbar is above)
-            g.Children.Add(new RectangleGeometry(new Rect(a.X, a.Y, a.Width, Math.Max(0, a.Height - rad))));
-        g.Freeze();
-        return g;
-    }
-
-    void SizeGlass() {   // each photo at the size it was taken: a resize leaves it in place until the next one
+    void SizeGlass() {   // the picture covers the window plus PAD; its blurry edges fall outside
         double pd = PAD / dip;
-        Backdrop.Width = shotW / dip; Backdrop.Height = shotH / dip;
-        WinBlur.Margin = new Thickness(-pd, -pd, 0, 0);
-        WinBlur.Width = shotW / dip + 2 * pd; WinBlur.Height = shotH / dip + 2 * pd;
+        double w = shotW / dip + 2 * pd, h = shotH / dip + 2 * pd;
+        foreach (Image img in new Image[] { WinBlur, Backdrop }) {
+            img.Margin = new Thickness(-pd, -pd, 0, 0); img.Width = w; img.Height = h;
+        }
+        PBackdrop.Width = w; PBackdrop.Height = h;
+        PBackdrop.Margin = new Thickness((tgt.X - pillRect.X) / dip - pd, (tgt.Y - pillRect.Y) / dip - pd, 0, 0);
     }
 
     void Center() {
         if (!hasArea) return;
         Rect a = area;
-        Card.Margin = new Thickness(0); Pill.Margin = new Thickness(0);   // measured sizes include the margin
+        Card.Margin = new Thickness(0);   // measured sizes include the margin
         Card.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         double cw = Card.DesiredSize.Width, ch = Card.DesiredSize.Height;
-        Card.Margin = new Thickness(Math.Max(8, a.X + (a.Width - cw) / 2), Math.Max(8, a.Y + (a.Height - ch) / 2), 0, 0);
+        Card.Margin = new Thickness(Math.Max(8, (a.Width - cw) / 2), Math.Max(8, (a.Height - ch) / 2), 0, 0);
+        PlacePill();
+    }
+
+    // The pill window: just around the pill, at the top of the app's window.
+    void PlacePill() {
+        if (Pill.Visibility != Visibility.Visible) return;
+        Pill.Margin = new Thickness(SHADOW);
         Pill.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-        double pw = Pill.DesiredSize.Width;
-        Pill.CornerRadius = new CornerRadius(Pill.DesiredSize.Height / 2);   // a true capsule
-        Pill.Margin = new Thickness(Math.Max(8, a.X + (a.Width - pw) / 2), a.Y + 16, 0, 0);
+        double pw = Pill.DesiredSize.Width - 2 * SHADOW, ph = Pill.DesiredSize.Height - 2 * SHADOW;
+        Pill.CornerRadius = new CornerRadius(ph / 2);   // a true capsule
+        int ww = (int)Math.Ceiling((pw + 2 * SHADOW) * dip), wh = (int)Math.Ceiling((ph + 2 * SHADOW) * dip);
+        int x = tgt.X + (tgt.Width - ww) / 2, y = tgt.Y + (int)(16 * dip) - (int)(SHADOW * dip);
+        pillRect = new Drawing.Rectangle(x, y, ww, wh);
+        IntPtr h = new WindowInteropHelper(PillWin).Handle;
+        if (h != IntPtr.Zero) Native.SetWindowPos(h, Preview ? new IntPtr(-1) : IntPtr.Zero, x, y, ww, wh, Preview ? 0x0010u : 0x0014u);
+        else { PillWin.Left = x / dip; PillWin.Top = y / dip; PillWin.Width = ww / dip; PillWin.Height = wh / dip; }
+        PBackdrop.Margin = new Thickness((tgt.X - x) / dip - PAD / dip, (tgt.Y - y) / dip - PAD / dip, 0, 0);
     }
 
     // ---- the glass follows the card and pill, frame by frame
     public void ClipGlass() {
-        var group = new GeometryGroup();
-        double op = 0.0;
-        UIElement[] els = { Card, Pill };
-        double[] radii = { 26.0, Pill.ActualHeight / 2 };
-        for (int i = 0; i < els.Length; i++) {
-            var el = (FrameworkElement)els[i];
-            if (el.Visibility != Visibility.Visible || el.Opacity <= 0.01 || el.ActualWidth <= 0) continue;
-            Rect b;
-            try { b = el.TransformToAncestor(Root).TransformBounds(new Rect(0, 0, el.ActualWidth, el.ActualHeight)); }
-            catch { continue; }
-            double k = b.Width / Math.Max(1.0, el.ActualWidth);
-            group.Children.Add(new RectangleGeometry(b, radii[i] * k, radii[i] * k));
-            op = Math.Max(op, el.Opacity);
-        }
-        Backdrop.Clip = group;
-        Backdrop.Opacity = op;
+        Clip(Card, 26.0, Backdrop, Root);
+        Clip(Pill, Pill.ActualHeight / 2, PBackdrop, PRoot);
+    }
+    static void Clip(FrameworkElement el, double radius, Image img, Grid root) {
+        if (el.Visibility != Visibility.Visible || el.Opacity <= 0.01 || el.ActualWidth <= 0) { img.Opacity = 0; return; }
+        Rect b;
+        try { b = el.TransformToAncestor(root).TransformBounds(new Rect(0, 0, el.ActualWidth, el.ActualHeight)); }
+        catch { return; }
+        double k = b.Width / Math.Max(1.0, el.ActualWidth);
+        b.Offset(-img.Margin.Left, -img.Margin.Top);   // into the picture's own coordinates
+        img.Clip = new RectangleGeometry(b, radius * k, radius * k);
+        img.Opacity = el.Opacity;
     }
 
-    // ---- motion: a quick scale-up that overshoots a little and settles (iOS alert feel)
+    // ---- motion
     static DoubleAnimation Anim(double from, double to, int ms, IEasingFunction ease) {
         var a = new DoubleAnimation(from, to, new Duration(TimeSpan.FromMilliseconds(ms)));
         if (ease != null) a.EasingFunction = ease;
@@ -458,9 +768,29 @@ class Popup {
         scale.BeginAnimation(ScaleTransform.ScaleYProperty, Anim(1, 0.9, 150, e));
         el.BeginAnimation(UIElement.OpacityProperty, fade);
     }
-    void DimTo(double v) {   // the app's window blurs and darkens together
-        Dim.BeginAnimation(UIElement.OpacityProperty, Anim(Dim.Opacity, v, 220, null));
-        WinBlur.BeginAnimation(UIElement.OpacityProperty, Anim(WinBlur.Opacity, v, 260, null));
+
+    // The glass window fades as a whole (the app shows through while it does).
+    void FadeGlass(double to, EventHandler done) {
+        fadeTo = to; fadeDone = done;
+        if (to > 0 && Glass.Visibility != Visibility.Visible) Glass.Visibility = Visibility.Visible;
+        fader.Start();
+    }
+    void OnFade(object sender, EventArgs e) {
+        double step = 15.0 / 230.0;
+        glassAlpha = fadeTo > glassAlpha ? Math.Min(fadeTo, glassAlpha + step) : Math.Max(fadeTo, glassAlpha - step);
+        IntPtr h = new WindowInteropHelper(Glass).Handle;
+        if (h != IntPtr.Zero) {
+            double eased = 1 - (1 - glassAlpha) * (1 - glassAlpha);   // ease out
+            // at most 254: a fully opaque window over Chrome/Edge (and other apps
+            // that save power under covered windows) would make them stop drawing,
+            // and the live picture would freeze. 254 looks the same.
+            Native.SetLayeredWindowAttributes(h, 0, (byte)Math.Round(254 * eased), 2);
+        }
+        if (Math.Abs(glassAlpha - fadeTo) < 0.001) {
+            fader.Stop();
+            var d = fadeDone; fadeDone = null;
+            if (d != null) d(this, EventArgs.Empty);
+        }
     }
 
     void Finish(string answer) {
@@ -468,9 +798,9 @@ class Popup {
         answered = true;
         timer.Stop();
         Program.Answer(Id, answer);
-        DimTo(0);
-        EventHandler close = delegate { Win.Close(); };
-        if (Pill.Visibility == Visibility.Visible) Shrink(Pill, PillScale, close); else Shrink(Card, CardScale, close);
+        EventHandler close = delegate { Close(); };
+        if (pillOn) { Shrink(Pill, PillScale, close); FadeGlass(0, null); }
+        else { Shrink(Card, CardScale, null); FadeGlass(0, close); }
     }
 
     static string Clock(int s) { return s >= 60 ? string.Format("{0}:{1:00}", s / 60, s % 60) : s + " s"; }
@@ -478,26 +808,30 @@ class Popup {
 
     // ---- phases
     void ShowCard(string body, string a, string b, bool countdown) {
-        Pill.Visibility = Visibility.Collapsed;
+        if (pillOn) { pillOn = false; Shrink(Pill, PillScale, delegate { if (!pillOn) PillWin.Hide(); }); }
         Msg.Text = body;
         BtnA.Content = a;
         if (!string.IsNullOrEmpty(b)) { BtnB.Content = b; BtnB.Visibility = Visibility.Visible; } else BtnB.Visibility = Visibility.Collapsed;
         Main.Visibility = Visibility.Visible; SheetBox.Visibility = Visibility.Collapsed;
         Count.Visibility = countdown ? Visibility.Visible : Visibility.Collapsed;
-        Dim.IsHitTestVisible = true;
         Card.Visibility = Visibility.Visible;   // a collapsed card measures 0 wide
         Center();
-        DimTo(1);
+        glassOn = true;
+        FadeGlass(1, null);
+        Native.SetForegroundWindow(new WindowInteropHelper(Glass).Handle);
         Pop(Card, CardScale, 0.82, 0.42, 400);
     }
     void ShowPill(string button) {
-        Dim.IsHitTestVisible = false;   // see-through from here: clicks reach the app underneath
-        DimTo(0);
-        if (Card.Visibility == Visibility.Visible && Card.Opacity > 0)
-            Shrink(Card, CardScale, delegate { Card.Visibility = Visibility.Collapsed; });
+        if (glassOn) {   // step aside: the app is usable again around the pill
+            glassOn = false;
+            Shrink(Card, CardScale, null);
+            FadeGlass(0, delegate { if (!glassOn) Glass.Hide(); });
+        }
         if (!string.IsNullOrEmpty(button)) { PillBtn.Content = button; PillBtn.Visibility = Visibility.Visible; } else PillBtn.Visibility = Visibility.Collapsed;
         Pill.Visibility = Visibility.Visible;
-        Center();
+        PlacePill();
+        pillOn = true;
+        if (!PillWin.IsVisible) PillWin.Show();
         Pop(Pill, PillScale, 0.7, 0.5, 420);
     }
     void UpdateText() {
@@ -508,7 +842,7 @@ class Popup {
             case "finished": Count.Text = "Closing in " + t; break;
             case "extra": PillText.Text = App + " closes in " + t; break;
         }
-        if (Pill.Visibility == Visibility.Visible) Center();   // the countdown changes the pill's width
+        if (pillOn) PlacePill();   // the countdown changes the pill's width
     }
     void StartPhase(string p, int secs) { step = p; left = secs; UpdateText(); timer.Start(); }
 
@@ -564,7 +898,6 @@ class Popup {
                 StartPhase("save", Seconds);
                 break;
             case "toast":
-                Dim.IsHitTestVisible = false;
                 PillText.Text = Seconds + " minutes left on " + App + " today";
                 ShowPill("");
                 step = "toast"; left = 5; timer.Start();
@@ -572,49 +905,49 @@ class Popup {
         }
     }
 
-    // ---- follow the app's window (WinEvents, plus a check every 250 ms) and refresh the glass
+    // ---- follow the app's window (WinEvents, plus a check every 250 ms); photos only without live capture
     void OnFollow(object sender, EventArgs e) {
         DateTime t = DateTime.Now;
         if (t >= nextPoll) Refit();
-        if (!shooting && t >= nextShot && !Preview && !answered && Win.Visibility == Visibility.Visible &&
-            (Dim.Opacity > 0.05 || Card.Opacity > 0.05 || Pill.Opacity > 0.05)) {
+        if (cap == null && !shooting && t >= nextShot && !Preview && !answered && glassOn && AppInFront()) {
             nextShot = t.AddSeconds(1);
-            RefreshGlass();
+            RefreshPhoto();
         }
     }
 
     void Refit() {
         nextPoll = DateTime.Now.AddMilliseconds(250);
-        if (Preview || answered) return;
-        if (!Native.IsWindow(Hwnd)) { Win.Close(); return; }   // the app closed: nothing left to ask
+        if (Preview || closing) return;
+        if (!Native.IsWindow(Hwnd)) { Close(); return; }   // the app closed: nothing left to ask
         Drawing.Rectangle now;
         if (!GetTarget(out now)) {   // minimized or hidden (in the tray): out of the way
-            if (Win.Visibility == Visibility.Visible) Win.Visibility = Visibility.Hidden;
+            if (Glass.IsVisible) Glass.Hide();
+            if (PillWin.IsVisible) PillWin.Hide();
             return;
         }
-        if (Win.Visibility != Visibility.Visible) { Win.Visibility = Visibility.Visible; nextShot = DateTime.Now; }
+        if (glassOn && !Glass.IsVisible) { Glass.Show(); nextShot = DateTime.Now; }
+        if (pillOn && !PillWin.IsVisible) PillWin.Show();
         if (now != tgt) {
             tgt = now;
-            FitWindow();
-            DateTime soon = DateTime.Now.AddMilliseconds(150);   // a fresh blur soon, also while it's still being dragged
-            if (nextShot > soon) nextShot = soon;
+            FitGlass();
+            if (cap == null) {   // a fresh photo soon, also while it's still being dragged
+                DateTime soon = DateTime.Now.AddMilliseconds(150);
+                if (nextShot > soon) nextShot = soon;
+            }
         }
     }
 
-    void RefreshGlass() {
+    void RefreshPhoto() {
         // photograph what's under us without photographing ourselves: hidden
         // from screen capture for a moment (it stays on the screen)
-        IntPtr h = new WindowInteropHelper(Win).Handle;
+        IntPtr h = new WindowInteropHelper(Glass).Handle;
         if (!Native.SetWindowDisplayAffinity(h, 0x11)) return;   // WDA_EXCLUDEFROMCAPTURE (Windows 10 2004+)
         shooting = true;
         var t = new DispatcherTimer(); t.Interval = TimeSpan.FromMilliseconds(60);
         t.Tick += delegate {
             t.Stop();
-            BitmapSource s1 = GetBackdrop(12, 0), s2 = GetBackdrop(20, PAD);
-            if (s1 != null) Backdrop.Source = s1;
-            if (s2 != null) WinBlur.Source = s2;
-            if (s1 != null || s2 != null) { shotW = tgt.Width; shotH = tgt.Height; SizeGlass(); }
-            Native.SetWindowDisplayAffinity(new WindowInteropHelper(Win).Handle, 0);
+            if (!closing && AppInFront()) UsePhoto(Photograph(16, PAD));
+            if (!closing) Native.SetWindowDisplayAffinity(new WindowInteropHelper(Glass).Handle, 0);
             shooting = false;
         };
         t.Start();
@@ -669,27 +1002,30 @@ static class Program {
     }
 
     static void Warm() {
-        // the slow first calls (XAML, a layered window, capture) happen now, while nobody waits
+        // the slow first calls (XAML, windows, capture, the GPU) happen now, while nobody waits
         try {
-            // the real popup, off-screen and never activated: every template, effect and font gets loaded
-            string xaml = Popup.Xaml;
-            foreach (string k in new string[] { "ACCENT", "TINT", "RIM", "TEXT", "DIM", "ROW", "SEP", "HOVER", "SAND", "VEIL" })
-                xaml = xaml.Replace("{" + k + "}", "#80808080");
-            var w = (Window)XamlReader.Parse(xaml);
-            w.ShowActivated = false; w.Topmost = false;
-            w.WindowStartupLocation = WindowStartupLocation.Manual;
-            w.Left = -20000; w.Top = -20000; w.Width = 400; w.Height = 400;
-            var card = (FrameworkElement)w.FindName("Card"); card.Opacity = 1;
-            var msg = (TextBlock)w.FindName("Msg"); msg.Text = "You've reached your limit.";
-            w.Show();
-            var t = new DispatcherTimer(); t.Interval = TimeSpan.FromMilliseconds(250);
-            t.Tick += delegate { t.Stop(); w.Close(); };
-            t.Start();
+            foreach (bool glass in new bool[] { true, false }) {
+                string xaml = Popup.Xaml;
+                foreach (string k in new string[] { "ACCENT", "TINT", "RIM", "TEXT", "DIM", "ROW", "SEP", "HOVER", "SAND", "VEIL" })
+                    xaml = xaml.Replace("{" + k + "}", "#80808080");
+                if (glass) xaml = xaml.Replace("AllowsTransparency=\"True\" Background=\"Transparent\"", "AllowsTransparency=\"False\" Background=\"#FF202020\"");
+                var w = (Window)XamlReader.Parse(xaml);
+                w.ShowActivated = false; w.Topmost = false;
+                w.WindowStartupLocation = WindowStartupLocation.Manual;
+                w.Left = -20000; w.Top = -20000; w.Width = 400; w.Height = 400;
+                ((FrameworkElement)w.FindName("Card")).Opacity = 1;
+                ((TextBlock)w.FindName("Msg")).Text = "You've reached your limit.";
+                w.Show();
+                var t = new DispatcherTimer(); t.Interval = TimeSpan.FromMilliseconds(250);
+                t.Tick += delegate { t.Stop(); w.Close(); };
+                t.Start();
+            }
             IntPtr hb = Native.Snap(0, 0, 64, 64, 8, 8); Drawing.Image.FromHbitmap(hb).Dispose(); Native.DeleteObject(hb);
             var unused = System.Windows.Forms.Screen.FromRectangle(new Drawing.Rectangle(0, 0, 10, 10)).Bounds;
             var vs = System.Windows.Forms.SystemInformation.VirtualScreen;
             Native.PageRect(IntPtr.Zero);
-        } catch { }
+            Gpu.Init();
+        } catch (Exception e) { Console.Error.WriteLine("warm: " + e.Message); }
     }
 
     [STAThread]
@@ -703,8 +1039,7 @@ static class Program {
         Console.SetOut(stdout);
         int parent = 0;
         for (int i = 0; i + 1 < args.Length; i++) if (args[i] == "--parent") int.TryParse(args[i + 1], out parent);
-        string here = AppDomain.CurrentDomain.BaseDirectory;
-        string xamlPath = System.IO.Path.Combine(here, "shield.xaml");
+        string xamlPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "shield.xaml");
         for (int i = 0; i + 1 < args.Length; i++) if (args[i] == "--xaml") xamlPath = args[i + 1];
         Popup.Xaml = File.ReadAllText(xamlPath, Encoding.UTF8);
 

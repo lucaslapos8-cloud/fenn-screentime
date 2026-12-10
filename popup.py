@@ -24,7 +24,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MAX_AGE = 300.0  # a stuck window never blocks limits for good
 NO_WINDOW = 0x08000000
 SHIELD_REFS = ["PresentationFramework.dll", "PresentationCore.dll", "WindowsBase.dll", "System.Xaml.dll",
-               "System.Drawing.dll", "System.Windows.Forms.dll", "UIAutomationClient.dll", "UIAutomationTypes.dll"]
+               "System.Drawing.dll", "System.Windows.Forms.dll", "UIAutomationClient.dll", "UIAutomationTypes.dll",
+               # the live picture (Windows.Graphics.Capture): .NET's WinRT bridge + Windows' own metadata
+               "System.Runtime.dll", "System.Runtime.WindowsRuntime.dll", "System.Runtime.InteropServices.WindowsRuntime.dll"]
+SHIELD_WINMD = ["Windows.Foundation.winmd", "Windows.Graphics.winmd"]
 
 
 def build_shield(data_dir):
@@ -33,7 +36,7 @@ def build_shield(data_dir):
     try:
         with open(os.path.join(HERE, "shield.cs"), "rb") as f:
             code = f.read()
-        tag = hashlib.sha1(code + b"|".join(r.encode() for r in SHIELD_REFS)).hexdigest()[:10]
+        tag = hashlib.sha1(code + b"|".join(r.encode() for r in SHIELD_REFS + SHIELD_WINMD)).hexdigest()[:10]
         bindir = os.path.join(data_dir, "bin")
         os.makedirs(bindir, exist_ok=True)
         exe = os.path.join(bindir, "shield-%s.exe" % tag)
@@ -51,7 +54,8 @@ def build_shield(data_dir):
             return None
         tmp = os.path.join(bindir, "shield-%s.new.exe" % tag)
         args = [os.path.join(base, "csc.exe"), "-nologo", "-target:winexe", "-optimize+", "-out:" + tmp,
-                "-lib:" + os.path.join(base, "WPF")] + ["-r:" + r for r in SHIELD_REFS] + [os.path.join(HERE, "shield.cs")]
+                "-lib:" + os.path.join(base, "WPF")] + ["-r:" + r for r in SHIELD_REFS] + \
+               ["-r:" + os.path.join(windir, "System32", "WinMetadata", m) for m in SHIELD_WINMD] + [os.path.join(HERE, "shield.cs")]
         r = subprocess.run(args, capture_output=True, text=True, timeout=180, creationflags=NO_WINDOW, cwd=bindir)
         if r.returncode != 0 or not os.path.exists(tmp):
             sys.stderr.write("shield: compile failed, using PowerShell popups\n%s\n" % (r.stdout or "")[-1500:])
