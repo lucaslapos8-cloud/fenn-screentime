@@ -538,14 +538,14 @@ class Popup {
     Window Make(bool glass) {
         var colors = new Dictionary<string, string>();
         colors["ACCENT"] = Accent;
-        colors["TINT"] = Solid ? (Dark ? "#FF2C2C2E" : "#FFF9F9FB") : (Dark ? "#C71C1C1E" : "#D1F4F4F7");
+        colors["TINT"] = Solid ? (Dark ? "#FF222224" : "#FFF9F9FB") : (Dark ? "#C71C1C1E" : "#D1F4F4F7");
         colors["RIM"] = Solid ? (Dark ? "#1FFFFFFF" : "#14000000") : (Dark ? "#26FFFFFF" : "#40FFFFFF");
         colors["TEXT"] = Dark ? "#FFFFFF" : "#1C1C1E";
         colors["DIM"] = Dark ? "#B0FFFFFF" : "#A01C1C1E";
         colors["ROW"] = Solid ? (Dark ? "#FF3A3A3C" : "#FFE9E9EE") : (Dark ? "#40767680" : "#33767680");
         colors["SEP"] = Dark ? "#30FFFFFF" : "#22000000";
         colors["HOVER"] = Dark ? "#18FFFFFF" : "#10000000";
-        colors["SAND"] = Solid ? (Dark ? "#2C2C2E" : "#F9F9FB") : (Dark ? "#1C1C1E" : "#FFFFFF");
+        colors["SAND"] = Solid ? (Dark ? "#222224" : "#F9F9FB") : (Dark ? "#1C1C1E" : "#FFFFFF");
         colors["VEIL"] = Dark ? "#47000000" : "#40FFFFFF";
         string xaml = Xaml;
         foreach (var kv in colors) xaml = xaml.Replace("{" + kv.Key + "}", kv.Value);
