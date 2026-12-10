@@ -328,6 +328,7 @@ class Popup {
     int pageTop;
     string uiaKey = "";
     int[] uiaInset;
+    bool uiaBusy, chromium;
     double dip = 1.0;
     Rect area;
     bool hasArea, answered, closing, extraUsed, shooting, refitQueued, framePending;
@@ -405,11 +406,12 @@ class Popup {
         result = Drawing.Rectangle.Empty;
         Native.RECT c = Native.PageRect(Hwnd);
         if (c.R - c.L < 200 || c.B - c.T < 120) {
+            // Chromium without its page window: switching tabs, or closing (Ctrl+W on the
+            // last tab). Never UI Automation then: a closing browser can block it, and the
+            // browser waits for us in turn. The remembered page top stands in.
+            if (chromium) return false;
             string key = fr.Width + "x" + fr.Height;
-            if (uiaKey != key) {
-                uiaKey = key; uiaInset = null;
-                try { uiaInset = UiaInset(fr); } catch { }
-            }
+            if (uiaKey != key && !uiaBusy) { uiaKey = key; AskUia(fr); }
             if (uiaInset == null) return false;
             c.L = fr.X + uiaInset[0]; c.T = fr.Y + uiaInset[1];
             c.R = fr.Right - uiaInset[2]; c.B = fr.Bottom - uiaInset[3];
@@ -423,8 +425,27 @@ class Popup {
         return true;
     }
 
-    int[] UiaInset(Drawing.Rectangle fr) {
-        var root = System.Windows.Automation.AutomationElement.FromHandle(Hwnd);
+    // UI Automation talks to the browser and can wait on it: never on this (the UI) thread.
+    void AskUia(Drawing.Rectangle fr) {
+        uiaBusy = true;
+        IntPtr h = Hwnd;
+        var t = new Thread(delegate() {
+            int[] inset = null;
+            try { inset = UiaInset(h, fr); } catch { }
+            Glass.Dispatcher.BeginInvoke(new Action(delegate {
+                uiaBusy = false;
+                if (closing) return;
+                if (inset != null) uiaInset = inset;
+                Refit();
+            }));
+        });
+        t.IsBackground = true;
+        t.SetApartmentState(ApartmentState.MTA);
+        t.Start();
+    }
+
+    static int[] UiaInset(IntPtr hwnd, Drawing.Rectangle fr) {
+        var root = System.Windows.Automation.AutomationElement.FromHandle(hwnd);
         var cond = new System.Windows.Automation.PropertyCondition(
             System.Windows.Automation.AutomationElement.ControlTypeProperty, System.Windows.Automation.ControlType.Document);
         var doc = root.FindFirst(System.Windows.Automation.TreeScope.Descendants, cond);
@@ -635,6 +656,9 @@ class Popup {
         Glass.DpiChanged += delegate { FitGlass(); };
 
         if (!Preview) {
+            var cls = new StringBuilder(64);
+            Native.GetClassName(Hwnd, cls, 64);
+            chromium = cls.ToString().StartsWith("Chrome_WidgetWin");
             Watch();
             if (Gpu.Init()) {
                 try { cap = new Gpu.Capture(Hwnd, OnFrame); }
@@ -1156,6 +1180,30 @@ static class Program {
         } catch (Exception e) { Console.Error.WriteLine("warm: " + e.Message); }
     }
 
+    // Last resort: a UI thread stuck for ~9 s leaves a frozen popup on the screen
+    // ("not responding"). Note where it was stuck and quit: the plugin starts a new shield.
+    static void Watchdog(Thread uiThread) {
+        while (true) {
+            var pong = new ManualResetEvent(false);
+            ui.BeginInvoke(DispatcherPriority.Send, new Action(delegate { pong.Set(); }));
+            // twice: after the PC wakes from sleep the first wait can run out at once
+            if (!pong.WaitOne(6000) && !pong.WaitOne(3000)) {
+                string where;
+#pragma warning disable 618
+                try { uiThread.Suspend(); try { where = new StackTrace(uiThread, false).ToString(); } finally { uiThread.Resume(); } }
+                catch (Exception e) { where = "(no stack: " + e.Message + ")"; }
+#pragma warning restore 618
+                try {
+                    File.WriteAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "shield-hang.txt"),
+                                      DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " stuck for 9 s:\r\n" + where);
+                } catch { }
+                Process.GetCurrentProcess().Kill();
+            }
+            pong.Close();
+            Thread.Sleep(1000);
+        }
+    }
+
     [STAThread]
     static int Main(string[] args) {
         // measure and draw in real pixels (the screen may be at 125%): before WPF looks at it
@@ -1196,6 +1244,9 @@ static class Program {
         });
         reader.IsBackground = true; reader.Start();
 
+        var uiThread = Thread.CurrentThread;
+        var dog = new Thread(delegate() { Watchdog(uiThread); });
+        dog.IsBackground = true; dog.Start();
         ui.BeginInvoke(new Action(delegate {
             Warm();
             Console.Out.WriteLine("ready");
