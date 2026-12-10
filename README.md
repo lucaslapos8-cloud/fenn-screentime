@@ -286,9 +286,12 @@ Nook contributors).
   it, and switching apps never shows another app's picture in the blur.
 - The blur grows out of the sharp app when a Time Limit window opens and melts
   back into it when it closes, together with the card's spring.
-- Several tabs of a blocked site: OK closes the tab and the Time Limit window
-  simply stays for the next tab of the same site (no new animation); it fades
-  out only when the next tab is another site. Strict does the same.
+- The Time Limit window belongs to its browser tab (Chrome, Edge, Brave,
+  Helium and other Chromium browsers): switch to another tab and it's out of
+  the way at once; come back and it's simply there, no new animation. A new
+  page of a blocked site gets the full animation. OK closes the tab and lands
+  on the next one: its own window is already there, or this one stays for it
+  if it's the same site. Strict does the same.
 - Instant: Screen Time is now told by Windows the moment you switch apps or
   browser tabs instead of checking every second. The popup shows about a
   third of a second after a limited app or site comes up, and goes away

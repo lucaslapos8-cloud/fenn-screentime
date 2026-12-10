@@ -158,7 +158,7 @@ class Shield(object):
             for sid, (kind, info) in left.items():
                 self.on_answer(sid, kind, "exit", info, False)
 
-    def show(self, kind, app_name, accent, dark, hwnd, seconds, info, page):
+    def show(self, kind, app_name, accent, dark, hwnd, seconds, info, page, tab=0):
         """The popup's id, or None when the shield can't take it now."""
         if not self.usable():
             return None
@@ -166,9 +166,9 @@ class Shield(object):
             sid = self.next_id
             self.next_id += 1
             self.pending[sid] = (kind, info)
-        line = "show|%d|%s|%s|%s|%d|%d|%d|%s\n" % (
+        line = "show|%d|%s|%s|%s|%d|%d|%d|%s|%d\n" % (
             sid, kind, accent, "dark" if dark else "light", int(hwnd or 0), int(seconds), 1 if page else 0,
-            base64.b64encode(app_name.encode("utf-8")).decode("ascii"))
+            base64.b64encode(app_name.encode("utf-8")).decode("ascii"), int(tab or 0))
         try:
             self.proc.stdin.write(line)
             self.proc.stdin.flush()
@@ -188,14 +188,11 @@ class Shield(object):
     def close(self, sid):
         self._send("close|%d" % sid)
 
-    def end(self, sid):
-        self._send("end|%d" % sid)
-
-    def rearm(self, sid, kind, seconds):
+    def rearm(self, sid, kind, seconds, tab=0):
         with self.lock:
             if sid in self.pending:
                 self.pending[sid] = (kind, self.pending[sid][1])
-        self._send("rearm|%d|%s|%d" % (sid, kind, int(seconds)))
+        self._send("rearm|%d|%s|%d|%d" % (sid, kind, int(seconds), int(tab or 0)))
 
 
 class Popup(object):
@@ -212,26 +209,18 @@ class Popup(object):
             self.shield = Shield(exe, self._shield_answer)
 
     def _shield_answer(self, sid, kind, answer, info, held=False):
-        if held:   # a website's popup stays up while its tab closes
-            info = dict(info or {}, held=True)
+        if held:   # a website's popup stays up while its tab closes (marked on its own record)
+            if info is not None:
+                info["held"] = True
         else:
             with self.lock:
                 self.open.pop(("shield", sid), None)
         self.on_answer(kind, answer, info)
 
-    def end(self, proc):
-        """Fades a popup out (PowerShell popups just close)."""
-        if isinstance(proc, tuple) and self.shield is not None:
-            self.shield.end(proc[1])
-            with self.lock:
-                self.open.pop(proc, None)
-        else:
-            self._kill(proc)
-
-    def rearm(self, proc, kind, seconds):
+    def rearm(self, proc, kind, seconds, tab=0):
         """A held website popup: ready again for the next tab of the same site."""
         if isinstance(proc, tuple) and self.shield is not None:
-            self.shield.rearm(proc[1], kind, seconds)
+            self.shield.rearm(proc[1], kind, seconds, tab)
 
     def _spawn(self, extra):
         return subprocess.Popen(
@@ -274,11 +263,11 @@ class Popup(object):
             items = list(self.open.items())
         out = []
         for proc, (info, started) in items:
-            if now - started > MAX_AGE:
-                self._kill(proc)
-                continue
-            if isinstance(proc, tuple):   # a shield popup: its answer removes it
+            if isinstance(proc, tuple):   # a shield popup lives as long as its window or tab; its answer removes it
                 out.append((proc, info))
+                continue
+            if now - started > MAX_AGE:   # a stuck PowerShell popup never blocks limits for good
+                self._kill(proc)
                 continue
             if proc.poll() is not None and now - started > 3:
                 with self.lock:
@@ -287,9 +276,17 @@ class Popup(object):
             out.append((proc, info))
         return out
 
-    def busy(self, hwnd=None):
-        """A popup is up (on that window, when one is given)."""
-        return any(hwnd is None or (info or {}).get("hwnd") == int(hwnd or 0) for _, info in self.popups())
+    def busy(self, hwnd=None, tab=None):
+        """A popup is up (on that window, when one is given; on that browser tab,
+        when one is given: every tab of a browser window has its own)."""
+        for _, info in self.popups():
+            info = info or {}
+            if hwnd is not None and info.get("hwnd") != int(hwnd or 0):
+                continue
+            if tab and info.get("tab") and info.get("tab") != tab:
+                continue
+            return True
+        return False
 
     @staticmethod
     def _order(proc, order):
@@ -297,11 +294,11 @@ class Popup(object):
         proc.stdin.flush()
         proc.stdin.close()
 
-    def show(self, kind, app_name, accent, dark, hwnd=0, seconds=15, info=None, page=False):
+    def show(self, kind, app_name, accent, dark, hwnd=0, seconds=15, info=None, page=False, tab=0):
         """kind: ask | strict | save | again | toast. Toasts don't count as popups.
         page: a website's limit, so only the page is covered (tabs stay usable)."""
         if self.shield is not None:
-            sid = self.shield.show(kind, app_name, accent, dark, hwnd, seconds, info, page)
+            sid = self.shield.show(kind, app_name, accent, dark, hwnd, seconds, info, page, tab)
             if sid is not None:
                 if kind != "toast":
                     with self.lock:

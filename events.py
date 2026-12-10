@@ -5,7 +5,9 @@ Windows calls us back (SetWinEventHook, out of context, on a thread of our
 own that pumps messages) the moment:
   - another window comes to the front (EVENT_SYSTEM_FOREGROUND), and
   - a watched browser window's title changes (EVENT_OBJECT_NAMECHANGE on the
-    window itself): a tab switch or a page loading.
+    window itself): a tab switch or a page loading;
+  - a watched Chromium browser shows a tab's page window (EVENT_OBJECT_SHOW):
+    a tab switch or a new page, even when the titles are the same.
 Title events are only asked for browser processes main.py names (watch_pid),
 so the rest of the system's chatter never reaches Python.
 
@@ -20,6 +22,8 @@ u32 = ctypes.windll.user32
 
 EVENT_SYSTEM_FOREGROUND = 0x0003
 EVENT_OBJECT_NAMECHANGE = 0x800C
+EVENT_OBJECT_SHOW = 0x8002
+GA_ROOT = 2
 WINEVENT_OUTOFCONTEXT = 0x0000
 WINEVENT_SKIPOWNPROCESS = 0x0002
 OBJID_WINDOW = 0
@@ -32,13 +36,16 @@ u32.SetWinEventHook.argtypes = [w.DWORD, w.DWORD, w.HMODULE, WinEventProc, w.DWO
 u32.UnhookWinEvent.argtypes = [w.HANDLE]
 u32.PostThreadMessageW.argtypes = [w.DWORD, w.UINT, w.WPARAM, w.LPARAM]
 u32.GetMessageW.argtypes = [ctypes.POINTER(w.MSG), w.HWND, w.UINT, w.UINT]
+u32.GetAncestor.restype = w.HWND
+u32.GetAncestor.argtypes = [w.HWND, w.UINT]
+u32.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
 
 
 class Events(object):
     def __init__(self, on_event):
         self.on_event = on_event
         self.tid = 0
-        self.pids = {}            # browser pid -> its title hook
+        self.pids = {}            # browser pid -> its hooks (title, page shown)
         self.want = set()         # pids main.py asked for (applied on the hook thread)
         self.lock = threading.Lock()
         self.ready = threading.Event()
@@ -65,6 +72,12 @@ class Events(object):
                 self.on_event("fg", hwnd or 0)
             elif event == EVENT_OBJECT_NAMECHANGE and id_object == OBJID_WINDOW and id_child == 0 and hwnd:
                 self.on_event("title", hwnd)
+            elif event == EVENT_OBJECT_SHOW and id_object == OBJID_WINDOW and id_child == 0 and hwnd:
+                buf = ctypes.create_unicode_buffer(40)
+                if u32.GetClassNameW(hwnd, buf, 40) and buf.value == "Chrome_RenderWidgetHostHWND":
+                    root = u32.GetAncestor(hwnd, GA_ROOT)
+                    if root:
+                        self.on_event("tab", root)   # a tab's page came to the front
         except Exception:
             pass
 
@@ -76,11 +89,13 @@ class Events(object):
                 continue
             if len(self.pids) >= 8:   # a browser restarted many times: drop the oldest hooks
                 old = next(iter(self.pids))
-                u32.UnhookWinEvent(self.pids.pop(old))
-            h = u32.SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, None, self._proc,
-                                    pid, 0, WINEVENT_OUTOFCONTEXT)
-            if h:
-                self.pids[pid] = h
+                for h in self.pids.pop(old):
+                    u32.UnhookWinEvent(h)
+            hooks = [u32.SetWinEventHook(ev, ev, None, self._proc, pid, 0, WINEVENT_OUTOFCONTEXT)
+                     for ev in (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW)]
+            hooks = [h for h in hooks if h]
+            if hooks:
+                self.pids[pid] = hooks
 
     def _run(self):
         self.tid = ctypes.windll.kernel32.GetCurrentThreadId()
@@ -95,6 +110,6 @@ class Events(object):
             else:
                 u32.TranslateMessage(ctypes.byref(msg))
                 u32.DispatchMessageW(ctypes.byref(msg))
-        for h in list(self.pids.values()) + [fg]:
+        for h in [x for hs in self.pids.values() for x in hs] + [fg]:
             if h:
                 u32.UnhookWinEvent(h)

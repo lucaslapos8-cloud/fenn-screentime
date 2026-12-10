@@ -5,13 +5,16 @@
 // the same in PowerShell and is the fallback when this can't be built.
 //
 // Talks line by line:
-//   in:  show|<id>|<kind>|<accent>|<theme>|<hwnd>|<seconds>|<page 0/1>|<base64 utf-8 app name>
-//        close|<id> (at once)   end|<id> (fades out)   rearm|<id>|<kind>|<seconds>   quit
+//   in:  show|<id>|<kind>|<accent>|<theme>|<hwnd>|<seconds>|<page 0/1>|<base64 utf-8 app name>|<tab>
+//        close|<id>   rearm|<id>|<kind>|<seconds>|<tab>   quit
+// <tab>: a Chromium tab's own page window (0 if unknown). The popup belongs to
+// that tab: hidden at once while another tab shows, back at once (no
+// animation) when it's in front again, gone when the tab is closed.
 //   out: ready             a|<id>|<answer>             h|<id>|<answer>
 // A website's popup doesn't go away on OK (or Strict closing the tab): it
 // answers h| ("held"), hands the keyboard to the browser so the plugin can
 // close the tab, and stays. If the next tab is the same site the plugin sends
-// rearm (the card is simply ready again, no animation), otherwise end.
+// rearm (the card is ready again, now for that tab, no animation), otherwise close.
 // Kinds: ask, strict, save, again, toast. Answers: ok, ignore:more1,
 // ignore:remind15, ignore:today, close, exit (went away without an answer).
 // --parent <pid>: ends with the plugin. --xaml <file>: the window.
@@ -152,7 +155,7 @@ interface IDirect3DDxgiInterfaceAccess {
 [StructLayout(LayoutKind.Sequential)] struct MAPPED { public IntPtr pData; public uint RowPitch, DepthPitch; }
 
 // One captured picture of the app window: small BGRA pixels; Scale = small pixels per screen pixel.
-class Frame { public byte[] Px; public int W, H; public double Scale; }
+class Frame { public byte[] Px; public int W, H; public double Scale; public DateTime At = DateTime.Now; }
 
 static class Gpu {
     [DllImport("d3d11.dll")] static extern int D3D11CreateDevice(IntPtr adapter, int driverType, IntPtr software, uint flags, IntPtr levels, uint nLevels, uint sdk, out IntPtr device, out int level, out IntPtr context);
@@ -320,6 +323,7 @@ class Popup {
     public string Kind, App, Accent;
     public bool Dark, Page, Preview;
     public IntPtr Hwnd;
+    public IntPtr TabHwnd;  // its browser tab's page window (Chromium), or 0
     public uint Pid;
     public int Seconds;
 
@@ -333,6 +337,8 @@ class Popup {
     bool hasArea, answered, closing, extraUsed, shooting, refitQueued, framePending;
     bool held;    // answered OK on a website: waiting for the tab to close (rearm or end follows)
     bool quiet;   // rearming: the card changes without popping
+    bool tabHidden, tabGone;   // another tab is showing / its tab was closed
+    DateTime freshAfter = DateTime.MinValue;   // back on its tab: only pictures newer than this
     int left;
     string step = "";
     DateTime nextShot = DateTime.Now, nextPoll = DateTime.Now;
@@ -342,6 +348,7 @@ class Popup {
     const int SHADOW = 40; // room around the pill for its shadow
 
     Gpu.Capture cap;
+    bool liveOk;   // the live capture works for this window (paused while its tab is hidden)
     Frame latest, frame;
     WriteableBitmap live;
     int shotW, shotH;      // the window size the current picture was made for
@@ -381,6 +388,14 @@ class Popup {
         Drawing.Rectangle mon = System.Windows.Forms.Screen.FromRectangle(fr).Bounds;
         square = Native.IsZoomed(Hwnd) || (fr.Width >= mon.Width && fr.Height >= mon.Height);
         paged = false;
+        tabHidden = false;
+        if (Page && TabHwnd != IntPtr.Zero && !held) {
+            if (!Native.IsWindow(TabHwnd)) { tabGone = true; return false; }
+            if (Native.GetAncestor(TabHwnd, 2) != Hwnd || !Native.IsWindowVisible(TabHwnd)) {   // GA_ROOT
+                tabHidden = true;   // another tab is showing: out of the way until ours is back
+                return false;
+            }
+        }
         if (Page) {
             Drawing.Rectangle pg;
             if (GetPageRect(fr, out pg)) {
@@ -440,7 +455,7 @@ class Popup {
     // From the live capture: the window part under the popup plus PAD, edges repeated outward.
     void Compose() {
         Frame f = frame;
-        if (f == null || closing) return;
+        if (f == null || closing || tabHidden || f.At < freshAfter) return;   // never another tab's picture
         double k = f.Scale;
         int ow = Math.Max(1, (int)Math.Ceiling((tgt.Width + 2 * PAD) * k)), oh = Math.Max(1, (int)Math.Ceiling((tgt.Height + 2 * PAD) * k));
         if (live == null || live.PixelWidth != ow || live.PixelHeight != oh) {
@@ -637,7 +652,7 @@ class Popup {
         if (!Preview) {
             Watch();
             if (Gpu.Init()) {
-                try { cap = new Gpu.Capture(Hwnd, OnFrame); }
+                try { cap = new Gpu.Capture(Hwnd, OnFrame); liveOk = true; }
                 catch (Exception e) { Console.Error.WriteLine("capture: " + e.Message); cap = null; }
             }
         }
@@ -733,7 +748,7 @@ class Popup {
         double fit = Math.Min(1.0, Math.Min((area.Width - 32) / 340.0, (area.Height - 32) / 400.0));
         fit = Math.Max(0.78, fit);   // a smaller window gets a smaller card, a big one the full size
         CardSize.ScaleX = fit; CardSize.ScaleY = fit;
-        if (cap != null && frame != null) Compose(); else SizeGlass();
+        if (liveOk && frame != null) Compose(); else SizeGlass();
         Center();
     }
 
@@ -901,24 +916,15 @@ class Popup {
         Program.Held(Id, answer);
         Native.SetForegroundWindow(Hwnd);   // the browser gets the keyboard back: Ctrl+W closes the tab
     }
-    public void Rearm(string kind, int seconds) {   // the next tab is the same site: ready again, no animation
+    public void Rearm(string kind, int seconds, IntPtr tab) {   // the next tab is the same site: ready again, no animation
         if (closing) return;
         held = false; answered = false; extraUsed = false;
+        TabHwnd = tab; tabGone = false;
         Kind = kind; Seconds = seconds; left = seconds;
         Card.IsHitTestVisible = true;
         quiet = true;
         try { Begin(); } finally { quiet = false; }
     }
-    public void End() {   // fades out (another site, the limit answered elsewhere)
-        if (closing) return;
-        if (!answered) { answered = true; Program.Answer(Id, "exit"); }
-        timer.Stop();
-        EventHandler close = delegate { Close(); };
-        if (pillOn) { Shrink(Pill, PillScale, close); if (glassOn) BlurOut(null); }
-        else if (glassOn && Glass.IsVisible) { Shrink(Card, CardScale, null); BlurOut(close); }
-        else Close();
-    }
-
     static string Clock(int s) { return s >= 60 ? string.Format("{0}:{1:00}", s / 60, s % 60) : s + " s"; }
     const string DOT = "·";
 
@@ -1027,7 +1033,7 @@ class Popup {
     void OnFollow(object sender, EventArgs e) {
         DateTime t = DateTime.Now;
         if (t >= nextPoll) Refit();
-        if (cap == null && !shooting && t >= nextShot && !Preview && !answered && glassOn && AppInFront()) {
+        if (!liveOk && !shooting && t >= nextShot && !Preview && !answered && glassOn && AppInFront()) {
             nextShot = t.AddSeconds(1);
             RefreshPhoto();
         }
@@ -1038,17 +1044,26 @@ class Popup {
         if (Preview || closing) return;
         if (!Native.IsWindow(Hwnd)) { Close(); return; }   // the app closed: nothing left to ask
         Drawing.Rectangle now;
-        if (!GetTarget(out now)) {   // minimized or hidden (in the tray): out of the way
+        bool wasTabHidden = tabHidden;
+        if (!GetTarget(out now)) {   // minimized, hidden (in the tray) or another tab: out of the way
+            if (tabGone) { Close(); return; }   // its tab was closed
             if (Glass.IsVisible) Glass.Hide();
             if (PillWin.IsVisible) PillWin.Hide();
+            if (tabHidden && cap != null) { cap.Dispose(); cap = null; }   // nothing to watch while its tab is hidden
             return;
         }
-        if (glassOn && !Glass.IsVisible) { Glass.Show(); nextShot = DateTime.Now; }
+        if (liveOk && cap == null) {   // its tab is back: watch it again (the last picture shows meanwhile)
+            try { cap = new Gpu.Capture(Hwnd, OnFrame); } catch (Exception e) { Console.Error.WriteLine("capture: " + e.Message); liveOk = false; }
+        }
+        if (wasTabHidden) freshAfter = DateTime.Now.AddMilliseconds(30);   // back on its tab: its own pictures only
+        bool back = glassOn && !Glass.IsVisible;
+        if (back) { Glass.Show(); nextShot = DateTime.Now; }
         if (pillOn && !PillWin.IsVisible) PillWin.Show();
+        if (back && wasTabHidden) Native.SetForegroundWindow(new WindowInteropHelper(Glass).Handle);   // keys stay off the page
         if (now != tgt) {
             tgt = now;
             FitGlass();
-            if (cap == null) {   // a fresh photo soon, also while it's still being dragged
+            if (!liveOk) {   // a fresh photo soon, also while it's still being dragged
                 DateTime soon = DateTime.Now.AddMilliseconds(150);
                 if (nextShot > soon) nextShot = soon;
             }
@@ -1099,13 +1114,16 @@ static class Program {
     static void Handle(string line) {
         string[] f = line.Split('|');
         if (f[0] == "quit") { Quit(); return; }
-        if ((f[0] == "close" || f[0] == "end" || f[0] == "rearm") && f.Length >= 2) {
+        if ((f[0] == "close" || f[0] == "rearm") && f.Length >= 2) {
             int id; if (!int.TryParse(f[1], out id)) return;
             foreach (Popup p in popups.ToArray()) {
                 if (p.Id != id) continue;
                 if (f[0] == "close") p.Kill();
-                else if (f[0] == "end") p.End();
-                else if (f.Length >= 4) { int secs; int.TryParse(f[3], out secs); p.Rearm(f[2], secs); }
+                else if (f.Length >= 4) {
+                    int secs; int.TryParse(f[3], out secs);
+                    long tab = 0; if (f.Length >= 5) long.TryParse(f[4], out tab);
+                    p.Rearm(f[2], secs, new IntPtr(tab));
+                }
             }
             return;
         }
@@ -1115,6 +1133,8 @@ static class Program {
             pop.Id = int.Parse(f[1]); pop.Kind = f[2]; pop.Accent = f[3]; pop.Dark = f[4] != "light";
             pop.Hwnd = new IntPtr(long.Parse(f[5])); pop.Seconds = int.Parse(f[6]); pop.Page = f[7] == "1";
             pop.App = Encoding.UTF8.GetString(Convert.FromBase64String(f[8]));
+            long tab = 0; if (f.Length >= 10) long.TryParse(f[9], out tab);
+            pop.TabHwnd = new IntPtr(tab);
             popups.Add(pop);
             pop.Open();
         } catch (Exception e) {

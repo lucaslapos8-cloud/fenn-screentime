@@ -281,6 +281,25 @@ def _class_name(hwnd):
     return buf.value if n else ""
 
 
+def active_tab(hwnd):
+    """A Chromium browser window's tab in front: its page window (each tab has
+    its own, kept while the tab lives), or 0 (Firefox, other apps)."""
+    best = [0, 0]
+
+    def cb(child, lparam):
+        if u32.IsWindowVisible(child) and _class_name(child) == "Chrome_RenderWidgetHostHWND":
+            r = wintypes.RECT()
+            u32.GetWindowRect(child, ctypes.byref(r))
+            area = (r.right - r.left) * (r.bottom - r.top)
+            if area > best[1]:
+                best[0], best[1] = child, area
+        return True
+
+    proc = WNDENUMPROC(cb)
+    u32.EnumChildWindows(hwnd, proc, 0)
+    return int(best[0] or 0)
+
+
 def _uwp_real_path(hwnd, host_pid):
     """ApplicationFrameHost hosts UWP windows: the real app is a child window owned by another process."""
     found = []
