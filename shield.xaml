@@ -81,6 +81,7 @@
         <Image.Effect><BlurEffect Radius="34" KernelType="Gaussian"/></Image.Effect>
       </Image>
     </Grid>
+    <Image x:Name="Sharp" Stretch="Fill" Opacity="0" IsHitTestVisible="False" HorizontalAlignment="Left" VerticalAlignment="Top"/>
     <Rectangle x:Name="Dim" Fill="{VEIL}" Opacity="0"/>
     <Image x:Name="Backdrop" Stretch="Fill" Opacity="0" RenderOptions.BitmapScalingMode="Linear" IsHitTestVisible="False"
            HorizontalAlignment="Left" VerticalAlignment="Top">

@@ -284,6 +284,10 @@ Nook contributors).
 - Live blur (Windows 11): the app keeps moving under the frosted glass, like
   on a Mac. Resizing a window by its edges is smooth, with the blur glued to
   it, and switching apps never shows another app's picture in the blur.
+- The blur grows out of the sharp app when a Time Limit window opens and melts
+  back into it when it closes, together with the card's spring.
+- Several tabs of a blocked site: OK closes the tab, and the next one of the
+  same site gets its Time Limit window within a second (it waited 20 s).
 - Instant: Screen Time is now told by Windows the moment you switch apps or
   browser tabs instead of checking every second. The popup shows about a
   third of a second after a limited app or site comes up, and goes away

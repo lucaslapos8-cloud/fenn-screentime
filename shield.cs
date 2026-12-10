@@ -256,6 +256,31 @@ static class Gpu {
             } catch (Exception e) { Console.Error.WriteLine("frame: " + e.Message); }
         }
 
+        IntPtr full; uint fullW, fullH;
+
+        // The latest frame at full size (for the sharp first moment of the blur-in), or null.
+        public Frame Full() {
+            lock (Lock) {
+                if (mipTex == IntPtr.Zero || closed) return null;
+                if (full == IntPtr.Zero || fullW != texW || fullH != texH) {
+                    if (full != IntPtr.Zero) Marshal.Release(full);
+                    var s = new TEX2D { Width = texW, Height = texH, MipLevels = 1, ArraySize = 1, Format = 87, SampleCount = 1, Usage = 3, CPUAccessFlags = 0x20000 };
+                    Fn<CreateTexture2DFn>(dev, 5)(dev, ref s, IntPtr.Zero, out full);
+                    fullW = texW; fullH = texH;
+                }
+                Fn<CopySubFn>(ctx, 46)(ctx, full, 0, 0, 0, 0, mipTex, 0, IntPtr.Zero);
+                MAPPED m;
+                if (Fn<MapFn>(ctx, 14)(ctx, full, 0, 1, 0, out m) != 0) return null;
+                var f = new Frame();
+                f.W = (int)fullW; f.H = (int)fullH; f.Scale = 1.0;
+                f.Px = new byte[fullW * fullH * 4];
+                for (int y = 0; y < fullH; y++)
+                    Marshal.Copy(new IntPtr(m.pData.ToInt64() + y * m.RowPitch), f.Px, (int)(y * fullW * 4), (int)fullW * 4);
+                Fn<UnmapFn>(ctx, 15)(ctx, full, 0);
+                return f;
+            }
+        }
+
         void Setup(uint w, uint h) {   // a texture with mipmaps the GPU shrinks the frame into, and a tiny readable one
             Free();
             texW = w; texH = h;
@@ -273,7 +298,8 @@ static class Gpu {
             if (mipSrv != IntPtr.Zero) Marshal.Release(mipSrv);
             if (mipTex != IntPtr.Zero) Marshal.Release(mipTex);
             if (staging != IntPtr.Zero) Marshal.Release(staging);
-            mipSrv = mipTex = staging = IntPtr.Zero;
+            if (full != IntPtr.Zero) Marshal.Release(full);
+            mipSrv = mipTex = staging = full = IntPtr.Zero;
         }
 
         public void Dispose() {
@@ -304,7 +330,7 @@ class Popup {
     int left;
     string step = "";
     DateTime nextShot = DateTime.Now, nextPoll = DateTime.Now;
-    DispatcherTimer timer, follow, fader;
+    DispatcherTimer timer, follow;
     IntPtr[] hooks = new IntPtr[0];
     const int PAD = 60;    // screen pixels of picture around the window, so the blur doesn't fade at its edges
     const int SHADOW = 40; // room around the pill for its shadow
@@ -324,9 +350,11 @@ class Popup {
     StackPanel Main, SheetBox;
     Button BtnA, BtnB, PillBtn;
     bool glassOn, pillOn;   // which of the two should be on screen
-    double glassAlpha;      // 0..1, the glass window's fade
-    double fadeTo;
-    EventHandler fadeDone;
+    Image Sharp;            // the app, sharp: what the blur grows out of and melts back into
+    Rectangle Dim;
+    System.Windows.Media.Effects.BlurEffect sharpBlur;
+    const double BLUR = 30; // how blurred the sharp picture gets while it fades
+    bool parked = true;     // the glass waits off-screen until its first picture is drawn (no flash)
     Drawing.Rectangle pillRect;
 
     public static string Xaml;   // the window, with {ACCENT}-style colour slots
@@ -436,7 +464,8 @@ class Popup {
     }
 
     // Without the live capture: the screen under the app, photographed (div: how much smaller).
-    BitmapSource Photograph(int div, int pad) {
+    BitmapSource Photograph(int div, int pad) { return Photograph(div, pad, true); }
+    BitmapSource Photograph(int div, int pad, bool vivid) {
         try {
             var want = new Drawing.Rectangle(tgt.X - pad, tgt.Y - pad, tgt.Width + 2 * pad, tgt.Height + 2 * pad);
             var got = Drawing.Rectangle.Intersect(want, System.Windows.Forms.SystemInformation.VirtualScreen);
@@ -452,7 +481,7 @@ class Popup {
                 new float[] { 0, 0, 0, 1, 0 },
                 new float[] { 0, 0, 0, 0, 1 } });
             var ia = new Drawing.Imaging.ImageAttributes();
-            ia.SetColorMatrix(cm);
+            if (vivid) ia.SetColorMatrix(cm);
             int sw = Math.Max(1, want.Width / div), sh = Math.Max(1, want.Height / div);
             var small = new Drawing.Bitmap(sw, sh);
             using (var g = Drawing.Graphics.FromImage(small)) {
@@ -540,7 +569,11 @@ class Popup {
         Root = (Grid)Glass.FindName("Root");
         WinBlur = (Image)Glass.FindName("WinBlur"); Backdrop = (Image)Glass.FindName("Backdrop");
         ((FrameworkElement)Glass.FindName("Pill")).Visibility = Visibility.Collapsed;
-        var dim = (Rectangle)Glass.FindName("Dim"); dim.Opacity = 1;   // the whole window fades instead
+        Dim = (Rectangle)Glass.FindName("Dim");
+        Sharp = (Image)Glass.FindName("Sharp");
+        sharpBlur = new System.Windows.Media.Effects.BlurEffect();
+        sharpBlur.Radius = 0; sharpBlur.KernelType = System.Windows.Media.Effects.KernelType.Gaussian;
+        Sharp.Effect = sharpBlur;
         WinBlur.Opacity = 1;
         Card = (Border)Glass.FindName("Card");
         CardScale = (ScaleTransform)Glass.FindName("CardScale"); CardSize = (ScaleTransform)Glass.FindName("CardSize");
@@ -579,7 +612,7 @@ class Popup {
             IntPtr h = new WindowInteropHelper(Glass).Handle;
             int ex = Native.GetWindowLong(h, -20);
             Native.SetWindowLong(h, -20, ex | 0x80000 | 0x80);           // LAYERED (whole-window alpha only), TOOLWINDOW
-            Native.SetLayeredWindowAttributes(h, 0, 0, 2);               // starts invisible, fades in
+            Native.SetLayeredWindowAttributes(h, 0, 254, 2);             // see FadeAlpha: never 255
             int none = unchecked((int)0xFFFFFFFE);
             Native.DwmSetWindowAttribute(h, 34, ref none, 4);            // no window border
             FitGlass();
@@ -606,7 +639,6 @@ class Popup {
         Place();
 
         follow = new DispatcherTimer(); follow.Interval = TimeSpan.FromMilliseconds(100); follow.Tick += OnFollow; follow.Start();
-        fader = new DispatcherTimer(); fader.Interval = TimeSpan.FromMilliseconds(15); fader.Tick += OnFade;
 
         if (Kind == "toast") {
             Begin();   // shows the pill window
@@ -645,7 +677,6 @@ class Popup {
         hooks = new IntPtr[0];
         if (follow != null) follow.Stop();
         if (timer != null) timer.Stop();
-        if (fader != null) fader.Stop();
         if (cap != null) { cap.Dispose(); cap = null; }
         try { Glass.Close(); } catch { }
         try { PillWin.Close(); } catch { }
@@ -660,7 +691,12 @@ class Popup {
         if (h == IntPtr.Zero) { dip = Native.ScaleAt(tgt); Place(); return; }   // no glass (the toast): the pill still follows
         IntPtr after = Preview ? new IntPtr(-1) : IntPtr.Zero;
         uint flags = Preview ? 0x0010u : 0x0014u;     // NOACTIVATE (+ NOZORDER when owned)
-        Native.SetWindowPos(h, after, tgt.X, tgt.Y, tgt.Width, tgt.Height, flags);
+        int x = tgt.X, y = tgt.Y;
+        if (parked) {   // off every screen, same size: it draws there, then moves in at once
+            var vs = System.Windows.Forms.SystemInformation.VirtualScreen;
+            x = vs.Right + 100; y = vs.Top;
+        }
+        Native.SetWindowPos(h, after, x, y, tgt.Width, tgt.Height, flags);
         uint dpi = Native.GetDpiForWindow(h);
         if (dpi > 0) dip = dpi / 96.0;
         Shape(h);
@@ -769,29 +805,76 @@ class Popup {
         el.BeginAnimation(UIElement.OpacityProperty, fade);
     }
 
-    // The glass window fades as a whole (the app shows through while it does).
-    void FadeGlass(double to, EventHandler done) {
-        fadeTo = to; fadeDone = done;
-        if (to > 0 && Glass.Visibility != Visibility.Visible) Glass.Visibility = Visibility.Visible;
-        fader.Start();
+    // The app as it looks right now, sharp and unchanged, exactly under the glass.
+    BitmapSource SharpShot() {
+        try {
+            if (cap != null) {
+                Frame f = cap.Full();
+                if (f != null) {
+                    int x0 = Math.Max(0, tgt.X - frameRect.X), y0 = Math.Max(0, tgt.Y - frameRect.Y);
+                    int w = Math.Min(tgt.Width, f.W - x0), h = Math.Min(tgt.Height, f.H - y0);
+                    if (w > 0 && h > 0) {
+                        var wb = new WriteableBitmap(w, h, 96, 96, PixelFormats.Bgr32, null);
+                        wb.WritePixels(new Int32Rect(0, 0, w, h), f.Px, f.W * 4, (y0 * f.W + x0) * 4);
+                        wb.Freeze();
+                        return wb;
+                    }
+                }
+            }
+            return Photograph(1, 0, false);   // no capture: the screen under the (still invisible) glass
+        } catch { return null; }
     }
-    void OnFade(object sender, EventArgs e) {
-        double step = 15.0 / 230.0;
-        glassAlpha = fadeTo > glassAlpha ? Math.Min(fadeTo, glassAlpha + step) : Math.Max(fadeTo, glassAlpha - step);
-        IntPtr h = new WindowInteropHelper(Glass).Handle;
-        if (h != IntPtr.Zero) {
-            double eased = 1 - (1 - glassAlpha) * (1 - glassAlpha);   // ease out
-            // at most 254: a fully opaque window over Chrome/Edge (and other apps
-            // that save power under covered windows) would make them stop drawing,
-            // and the live picture would freeze. 254 looks the same.
-            Native.SetLayeredWindowAttributes(h, 0, (byte)Math.Round(254 * eased), 2);
-        }
-        if (Math.Abs(glassAlpha - fadeTo) < 0.001) {
-            fader.Stop();
-            var d = fadeDone; fadeDone = null;
-            if (d != null) d(this, EventArgs.Empty);
-        }
+
+    // The blur grows out of the sharp app (in) or melts back into it (out), like on a Mac.
+    void BlurIn(Action then) {
+        BitmapSource shot = SharpShot();
+        if (shot != null) {
+            Sharp.Source = shot;
+            Sharp.Width = shot.PixelWidth / dip; Sharp.Height = shot.PixelHeight / dip;
+            Sharp.BeginAnimation(UIElement.OpacityProperty, null); Sharp.Opacity = 1;
+        } else Sharp.Opacity = 0;
+        Dim.BeginAnimation(UIElement.OpacityProperty, null); Dim.Opacity = 0;
+        sharpBlur.BeginAnimation(System.Windows.Media.Effects.BlurEffect.RadiusProperty, null); sharpBlur.Radius = 0;
+        if (!parked) { parked = true; FitGlass(); }
+        if (!Glass.IsVisible) Glass.Show();
+        // move the window in only once the sharp picture has been drawn in it
+        // (else a frame of background or finished blur would flash), then let the blur grow
+        int frames = 0;
+        EventHandler onRender = null;
+        onRender = delegate {
+            if (++frames < 2) return;
+            CompositionTarget.Rendering -= onRender;
+            if (closing) return;
+            parked = false;
+            FitGlass();
+            if (then != null) then();
+            var ease = new CubicEase(); ease.EasingMode = EasingMode.EaseInOut;
+            sharpBlur.BeginAnimation(System.Windows.Media.Effects.BlurEffect.RadiusProperty, Anim(0, BLUR, 320, ease));
+            Sharp.BeginAnimation(UIElement.OpacityProperty, Anim(Sharp.Opacity, 0, 340, ease));
+            Dim.BeginAnimation(UIElement.OpacityProperty, Anim(0, 1, 300, ease));
+        };
+        CompositionTarget.Rendering += onRender;
     }
+    void BlurOut(EventHandler done) {
+        BitmapSource shot = SharpShot();
+        var ease = new CubicEase(); ease.EasingMode = EasingMode.EaseInOut;
+        var last = Anim(Sharp.Opacity, 1, 260, ease);
+        if (done != null) last.Completed += done;
+        if (shot != null) {
+            Sharp.Source = shot;
+            Sharp.Width = shot.PixelWidth / dip; Sharp.Height = shot.PixelHeight / dip;
+            sharpBlur.BeginAnimation(System.Windows.Media.Effects.BlurEffect.RadiusProperty, Anim(BLUR, 0, 260, ease));
+            Sharp.BeginAnimation(UIElement.OpacityProperty, last);
+        } else if (done != null) {
+            var t = new DispatcherTimer(); t.Interval = TimeSpan.FromMilliseconds(200);
+            t.Tick += delegate { t.Stop(); done(this, EventArgs.Empty); };
+            t.Start();
+        }
+        Dim.BeginAnimation(UIElement.OpacityProperty, Anim(Dim.Opacity, 0, 240, ease));
+    }
+    // FadeAlpha: the glass is shown at 254, not 255: a fully opaque window over
+    // Chrome/Edge (and other apps that save power under covered windows) would
+    // make them stop drawing, and the live picture would freeze. 254 looks the same.
 
     void Finish(string answer) {
         if (answered) return;
@@ -799,8 +882,8 @@ class Popup {
         timer.Stop();
         Program.Answer(Id, answer);
         EventHandler close = delegate { Close(); };
-        if (pillOn) { Shrink(Pill, PillScale, close); FadeGlass(0, null); }
-        else { Shrink(Card, CardScale, null); FadeGlass(0, close); }
+        if (pillOn) { Shrink(Pill, PillScale, close); if (glassOn) BlurOut(null); }
+        else { Shrink(Card, CardScale, null); BlurOut(close); }
     }
 
     static string Clock(int s) { return s >= 60 ? string.Format("{0}:{1:00}", s / 60, s % 60) : s + " s"; }
@@ -816,16 +899,18 @@ class Popup {
         Count.Visibility = countdown ? Visibility.Visible : Visibility.Collapsed;
         Card.Visibility = Visibility.Visible;   // a collapsed card measures 0 wide
         Center();
-        glassOn = true;
-        FadeGlass(1, null);
         Native.SetForegroundWindow(new WindowInteropHelper(Glass).Handle);
-        Pop(Card, CardScale, 0.82, 0.42, 400);
+        if (!glassOn) {   // the card pops the moment the glass is in place
+            glassOn = true;
+            Card.Opacity = 0;
+            BlurIn(delegate { Pop(Card, CardScale, 0.82, 0.42, 400); });
+        } else Pop(Card, CardScale, 0.82, 0.42, 400);
     }
     void ShowPill(string button) {
         if (glassOn) {   // step aside: the app is usable again around the pill
             glassOn = false;
             Shrink(Card, CardScale, null);
-            FadeGlass(0, delegate { if (!glassOn) Glass.Hide(); });
+            BlurOut(delegate { if (!glassOn) Glass.Hide(); });
         }
         if (!string.IsNullOrEmpty(button)) { PillBtn.Content = button; PillBtn.Visibility = Visibility.Visible; } else PillBtn.Visibility = Visibility.Collapsed;
         Pill.Visibility = Visibility.Visible;

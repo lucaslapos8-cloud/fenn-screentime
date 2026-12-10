@@ -649,6 +649,8 @@ def on_site_changed(msg):
 
 
 def reask_tick():
+    if R.tabclose:
+        finish_tab_closes()   # the tab closes as soon as the browser is back in front
     if not R.reask:
         return
     now = time.monotonic()
@@ -674,13 +676,16 @@ def finish_tab_closes():
         if now > until:
             R.tabclose.pop((key, hwnd), None)
             continue
-        if fg is None or fg.hwnd != hwnd:
-            continue
+        if fg is None or fg.hwnd != hwnd or winapi.u32.GetForegroundWindow() != hwnd:
+            continue   # the browser itself must have the keyboard (not the popup still fading out)
         got = HELPER.latest(hwnd, max_age=3.0)
         site = got[0] if got and not got[1] else None
         if site and "web:" + (db.web_app_of(site) or site) == key:
             winapi.send_ctrl_w()
             R.tabclose.pop((key, hwnd), None)
+            # the browser shows another tab now: if it's the same site, ask again
+            # right away (only a moment for its address bar to catch up)
+            R.cooldown[(key, hwnd)] = now + 0.4
 
 
 def close_app(key, force):
@@ -736,9 +741,10 @@ def on_limit_answer(msg):
         if answer == "ok":
             if web:
                 close_tab_later(key, info.get("hwnd"))
+                R.cooldown[here] = now + 6.5   # until the tab is closed (then 0.4 s, see finish_tab_closes)
             else:
                 close_app(key, False)
-            R.cooldown[here] = now + 20
+                R.cooldown[here] = now + 20
         elif answer.startswith("ignore:"):
             if answer == "ignore:more1":
                 st["extra"] = max(st["extra"], used + 60 - base)
@@ -751,9 +757,10 @@ def on_limit_answer(msg):
             st["closed"] = True
             if web:
                 close_tab_later(key, info.get("hwnd"))
+                R.cooldown[here] = now + 6.5
             else:
                 close_app(key, True)
-            R.cooldown[here] = now + 3
+                R.cooldown[here] = now + 3
         elif info.get("switched"):  # another tab: ask again as soon as the site is back
             R.cooldown.pop(here, None)
         else:  # closed without an answer (its window closed)
