@@ -74,11 +74,12 @@ def build_shield(data_dir):
 
 
 class Shield(object):
-    """The resident shield.exe: show|... and close|... in, ready and a|<id>|<answer> out."""
+    """The resident shield.exe: show|..., close|id, end|id, rearm|id|kind|seconds in;
+    ready, a|<id>|<answer> and h|<id>|<answer> (answered but still up: a held website popup) out."""
 
     def __init__(self, exe, on_answer):
         self.exe = exe
-        self.on_answer = on_answer   # (id, kind, answer, info)
+        self.on_answer = on_answer   # (id, kind, answer, info, held)
         self.proc = None
         self.ready = False
         self.stopping = False
@@ -135,16 +136,17 @@ class Shield(object):
                     if proc is self.proc:
                         self.ready = True
                         self.fails = 0
-                elif line.startswith("a|"):
+                elif line.startswith(("a|", "h|")):
                     parts = line.split("|", 2)
                     try:
                         sid = int(parts[1])
                     except (ValueError, IndexError):
                         continue
+                    held = line.startswith("h|")
                     with self.lock:
-                        item = self.pending.pop(sid, None)
+                        item = self.pending.get(sid) if held else self.pending.pop(sid, None)
                     if item is not None:
-                        self.on_answer(sid, item[0], parts[2] if len(parts) > 2 else "exit", item[1])
+                        self.on_answer(sid, item[0], parts[2] if len(parts) > 2 else "exit", item[1], held)
         except (OSError, ValueError):
             pass
         if proc is self.proc:   # it ended on its own: popups that were up went away unanswered
@@ -154,7 +156,7 @@ class Shield(object):
             with self.lock:
                 left, self.pending = self.pending, {}
             for sid, (kind, info) in left.items():
-                self.on_answer(sid, kind, "exit", info)
+                self.on_answer(sid, kind, "exit", info, False)
 
     def show(self, kind, app_name, accent, dark, hwnd, seconds, info, page):
         """The popup's id, or None when the shield can't take it now."""
@@ -176,12 +178,24 @@ class Shield(object):
             return None
         return sid
 
-    def close(self, sid):
+    def _send(self, line):
         try:
-            self.proc.stdin.write("close|%d\n" % sid)
+            self.proc.stdin.write(line + "\n")
             self.proc.stdin.flush()
         except (OSError, ValueError, AttributeError):
             pass
+
+    def close(self, sid):
+        self._send("close|%d" % sid)
+
+    def end(self, sid):
+        self._send("end|%d" % sid)
+
+    def rearm(self, sid, kind, seconds):
+        with self.lock:
+            if sid in self.pending:
+                self.pending[sid] = (kind, self.pending[sid][1])
+        self._send("rearm|%d|%s|%d" % (sid, kind, int(seconds)))
 
 
 class Popup(object):
@@ -197,10 +211,27 @@ class Popup(object):
         if exe:
             self.shield = Shield(exe, self._shield_answer)
 
-    def _shield_answer(self, sid, kind, answer, info):
-        with self.lock:
-            self.open.pop(("shield", sid), None)
+    def _shield_answer(self, sid, kind, answer, info, held=False):
+        if held:   # a website's popup stays up while its tab closes
+            info = dict(info or {}, held=True)
+        else:
+            with self.lock:
+                self.open.pop(("shield", sid), None)
         self.on_answer(kind, answer, info)
+
+    def end(self, proc):
+        """Fades a popup out (PowerShell popups just close)."""
+        if isinstance(proc, tuple) and self.shield is not None:
+            self.shield.end(proc[1])
+            with self.lock:
+                self.open.pop(proc, None)
+        else:
+            self._kill(proc)
+
+    def rearm(self, proc, kind, seconds):
+        """A held website popup: ready again for the next tab of the same site."""
+        if isinstance(proc, tuple) and self.shield is not None:
+            self.shield.rearm(proc[1], kind, seconds)
 
     def _spawn(self, extra):
         return subprocess.Popen(

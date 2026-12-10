@@ -111,6 +111,7 @@ R.expanded = set()   # browsers whose websites are open in the lists
 R.cooldown = {}      # (app key, window) -> monotonic time before which no new popup opens there
 R.kills = {}         # app key -> (monotonic time, pids) to force-close if still running
 R.reask = []         # (monotonic time, hwnd, browser kind): read the address bar again then
+R.held = {}          # (web key, browser hwnd) -> 0 while its held popup waits for the tab to close, then when it closed
 R.tabclose = {}      # ("web:<site>", browser hwnd) -> give-up time: close that tab when it is in front
 R.forget_armed = 0.0
 R.strict_pending = False
@@ -538,13 +539,25 @@ def check_limit(day, key, fg, site=None):
     # one popup per window: the same limit in another window or browser gets its own
     if POPUP.busy(hwnd) or time.monotonic() < R.cooldown.get((key, hwnd), 0.0):
         return
+    show_popup(popup_kind(mode, st), key, fg.hwnd if fg else 0)
+
+
+def popup_kind(mode, st):
     if mode == "ask":
-        kind = "ask"
-    elif st["closed"]:
-        kind = "again"
-    else:
-        kind = "save" if S["strict_save"] else "strict"
-    show_popup(kind, key, fg.hwnd if fg else 0)
+        return "ask"
+    if st["closed"]:
+        return "again"
+    return "save" if S["strict_save"] else "strict"
+
+
+def rearm_kind(key):
+    """The popup a website's limit still asks for (after its tab closed), or None."""
+    day = db.day(R.cur_ds)
+    lim = limit_of(key)
+    st = lstate(day, key)
+    if not lim or st["ignored"] or limit_used(day, key) < lim * 60 + st["extra"] or S["limit_mode"] == "notify":
+        return None
+    return popup_kind(S["limit_mode"], st)
 
 
 def watch_site_popup():
@@ -563,7 +576,8 @@ def watch_site_popup():
         if not private and site and "web:" + (db.web_app_of(site) or site) == key:
             continue
         info["switched"] = True
-        POPUP.close(proc)
+        R.held.pop((key, hwnd), None)
+        POPUP.end(proc)
 
 
 def fast_tick():
@@ -648,9 +662,49 @@ def on_site_changed(msg):
         log_err("site event")
 
 
+def popup_on(key, hwnd):
+    for proc, info in POPUP.popups():
+        if info.get("key") == key and info.get("hwnd") == hwnd:
+            return proc, info
+    return None, None
+
+
+def end_popup(key, hwnd):
+    proc, info = popup_on(key, hwnd)
+    if proc is not None:
+        info["switched"] = True   # no pause: a new popup may come when the site is back
+        POPUP.end(proc)
+
+
+def held_tick():
+    """A website's popup that stayed up through OK: once its tab has closed and
+    the browser shows the next tab, the same site keeps it (ready again, no
+    animation); anything else lets it fade out."""
+    now = time.monotonic()
+    for (key, hwnd), closed_at in list(R.held.items()):
+        if not closed_at:
+            continue   # the tab isn't closed yet
+        a = HELPER.answers.get(hwnd)
+        fresh = a is not None and a[2] > closed_at + 0.04
+        if not fresh and now - closed_at < 2.0:
+            continue
+        R.held.pop((key, hwnd), None)
+        site = a[0] if a and not a[1] else ""
+        proc, info = popup_on(key, hwnd)
+        if proc is None:
+            continue
+        kind = rearm_kind(key) if site and "web:" + (db.web_app_of(site) or site) == key else None
+        if kind:
+            POPUP.rearm(proc, kind, LIMIT_SECONDS.get(kind, 15))
+        else:
+            end_popup(key, hwnd)
+
+
 def reask_tick():
     if R.tabclose:
         finish_tab_closes()   # the tab closes as soon as the browser is back in front
+    if R.held:
+        held_tick()
     if not R.reask:
         return
     now = time.monotonic()
@@ -675,6 +729,8 @@ def finish_tab_closes():
     for (key, hwnd), until in list(R.tabclose.items()):
         if now > until:
             R.tabclose.pop((key, hwnd), None)
+            if R.held.pop((key, hwnd), None) is not None:   # the tab never closed: let the popup go
+                end_popup(key, hwnd)
             continue
         if fg is None or fg.hwnd != hwnd or winapi.u32.GetForegroundWindow() != hwnd:
             continue   # the browser itself must have the keyboard (not the popup still fading out)
@@ -683,6 +739,12 @@ def finish_tab_closes():
         if site and "web:" + (db.web_app_of(site) or site) == key:
             winapi.send_ctrl_w()
             R.tabclose.pop((key, hwnd), None)
+            if (key, hwnd) in R.held:   # its popup stays: the next tab decides (see held_tick)
+                R.held[(key, hwnd)] = now
+                kind = sites.browser_kind(fg.path) if fg.path else None
+                if kind:
+                    R.reask = [r for r in R.reask if r[1] != hwnd] + [(now + d, hwnd, kind) for d in (0.05, 0.15, 0.3, 0.6)]
+                continue
             # the browser shows another tab now: if it's the same site, ask again
             # right away (only a moment for its address bar to catch up)
             R.cooldown[(key, hwnd)] = now + 0.4
@@ -738,6 +800,15 @@ def on_limit_answer(msg):
         now = time.monotonic()
         web = key.startswith("web:")
         here = (key, int(info.get("hwnd") or 0))  # cooldowns are per window
+        if info.get("held"):   # a website's popup stays up: close the tab, the next tab decides
+            if answer == "close":
+                st["closed"] = True
+            R.held[here] = 0
+            close_tab_later(key, info.get("hwnd"))
+            db.mark(R.cur_ds)
+            return
+        if answer == "exit":
+            R.held.pop(here, None)
         if answer == "ok":
             if web:
                 close_tab_later(key, info.get("hwnd"))

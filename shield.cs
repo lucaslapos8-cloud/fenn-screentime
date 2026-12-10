@@ -6,8 +6,12 @@
 //
 // Talks line by line:
 //   in:  show|<id>|<kind>|<accent>|<theme>|<hwnd>|<seconds>|<page 0/1>|<base64 utf-8 app name>
-//        close|<id>        quit
-//   out: ready             a|<id>|<answer>
+//        close|<id> (at once)   end|<id> (fades out)   rearm|<id>|<kind>|<seconds>   quit
+//   out: ready             a|<id>|<answer>             h|<id>|<answer>
+// A website's popup doesn't go away on OK (or Strict closing the tab): it
+// answers h| ("held"), hands the keyboard to the browser so the plugin can
+// close the tab, and stays. If the next tab is the same site the plugin sends
+// rearm (the card is simply ready again, no animation), otherwise end.
 // Kinds: ask, strict, save, again, toast. Answers: ok, ignore:more1,
 // ignore:remind15, ignore:today, close, exit (went away without an answer).
 // --parent <pid>: ends with the plugin. --xaml <file>: the window.
@@ -327,6 +331,8 @@ class Popup {
     double dip = 1.0;
     Rect area;
     bool hasArea, answered, closing, extraUsed, shooting, refitQueued, framePending;
+    bool held;    // answered OK on a website: waiting for the tab to close (rearm or end follows)
+    bool quiet;   // rearming: the card changes without popping
     int left;
     string step = "";
     DateTime nextShot = DateTime.Now, nextPoll = DateTime.Now;
@@ -877,13 +883,40 @@ class Popup {
     // make them stop drawing, and the live picture would freeze. 254 looks the same.
 
     void Finish(string answer) {
-        if (answered) return;
+        if (answered || held) return;
+        if (Page && !Preview && glassOn && (answer == "ok" || answer == "close")) { Hold(answer); return; }
         answered = true;
         timer.Stop();
         Program.Answer(Id, answer);
         EventHandler close = delegate { Close(); };
         if (pillOn) { Shrink(Pill, PillScale, close); if (glassOn) BlurOut(null); }
         else { Shrink(Card, CardScale, null); BlurOut(close); }
+    }
+
+    // A website: the tab closes under the popup; the next tab decides (rearm or end).
+    void Hold(string answer) {
+        held = true;
+        timer.Stop();
+        Card.IsHitTestVisible = false;
+        Program.Held(Id, answer);
+        Native.SetForegroundWindow(Hwnd);   // the browser gets the keyboard back: Ctrl+W closes the tab
+    }
+    public void Rearm(string kind, int seconds) {   // the next tab is the same site: ready again, no animation
+        if (closing) return;
+        held = false; answered = false; extraUsed = false;
+        Kind = kind; Seconds = seconds; left = seconds;
+        Card.IsHitTestVisible = true;
+        quiet = true;
+        try { Begin(); } finally { quiet = false; }
+    }
+    public void End() {   // fades out (another site, the limit answered elsewhere)
+        if (closing) return;
+        if (!answered) { answered = true; Program.Answer(Id, "exit"); }
+        timer.Stop();
+        EventHandler close = delegate { Close(); };
+        if (pillOn) { Shrink(Pill, PillScale, close); if (glassOn) BlurOut(null); }
+        else if (glassOn && Glass.IsVisible) { Shrink(Card, CardScale, null); BlurOut(close); }
+        else Close();
     }
 
     static string Clock(int s) { return s >= 60 ? string.Format("{0}:{1:00}", s / 60, s % 60) : s + " s"; }
@@ -904,7 +937,7 @@ class Popup {
             glassOn = true;
             Card.Opacity = 0;
             BlurIn(delegate { Pop(Card, CardScale, 0.82, 0.42, 400); });
-        } else Pop(Card, CardScale, 0.82, 0.42, 400);
+        } else if (!quiet) Pop(Card, CardScale, 0.82, 0.42, 400);
     }
     void ShowPill(string button) {
         if (glassOn) {   // step aside: the app is usable again around the pill
@@ -1051,6 +1084,11 @@ static class Program {
         foreach (Popup p in popups.ToArray()) if (p.Pid == pid) p.Changed();
     }
 
+    public static void Held(int id, string answer) {
+        Console.Out.WriteLine("h|" + id + "|" + answer);
+        Console.Out.Flush();
+    }
+
     public static void Answer(int id, string answer) {
         Console.Out.WriteLine("a|" + id + "|" + answer);
         Console.Out.Flush();
@@ -1061,9 +1099,14 @@ static class Program {
     static void Handle(string line) {
         string[] f = line.Split('|');
         if (f[0] == "quit") { Quit(); return; }
-        if (f[0] == "close" && f.Length >= 2) {
+        if ((f[0] == "close" || f[0] == "end" || f[0] == "rearm") && f.Length >= 2) {
             int id; if (!int.TryParse(f[1], out id)) return;
-            foreach (Popup p in popups.ToArray()) if (p.Id == id) p.Kill();
+            foreach (Popup p in popups.ToArray()) {
+                if (p.Id != id) continue;
+                if (f[0] == "close") p.Kill();
+                else if (f[0] == "end") p.End();
+                else if (f.Length >= 4) { int secs; int.TryParse(f[3], out secs); p.Rearm(f[2], secs); }
+            }
             return;
         }
         if (f[0] != "show" || f.Length < 9) return;
