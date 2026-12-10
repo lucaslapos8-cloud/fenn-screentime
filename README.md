@@ -158,7 +158,13 @@ Downloads) · **Delete all data** (click twice).
 - Everything is in the plugin's data folder (`FENN_DATA_DIR`):
   `settings.json`, `apps.json` (name, program path and category of each
   app), one `day-YYYY-MM-DD.json` per day (with time per site), `icons\`
-  (app and site icons) and `tmp\` (copies of browsers' icon caches).
+  (app and site icons), `tmp\` (copies of browsers' icon caches) and
+  `bin\shield-<version>.exe`.
+- `shield.exe` is the Time Limit window as a small program. Screen Time
+  builds it on your PC from its own source file (`shield.cs`, in the plugin
+  folder, readable) with the C# compiler that comes with Windows (.NET
+  Framework 4). Nothing is downloaded. It runs only while you have limits
+  set, ends with the plugin, and never connects anywhere.
 
 ## Disclaimer
 
@@ -214,13 +220,18 @@ don't install it, or keep the limit mode on Notify.
   loading), through `SetWinEventHook` on a thread of its own; title events
   are only asked for browsers that were in front. Limits are checked right
   then instead of at the next one-second tick.
-- `limit.ps1` + `popup.py`: the Time Limit window (WPF) with a quick spring
-  scale-in, the Ignore sheet, the save countdown pill and the 5-minute toast;
-  one PowerShell process per popup, answering one line. While limits are
-  set, one is kept loaded and waiting (`-Standby`, about 60 MB) so a popup
-  shows in a fraction of a second; it ends with the plugin. The blur photos
-  are taken already shrunk (GDI StretchBlt, HALFTONE), and website popups sit
-  over the browser's page (Chromium's page window, or the UIA document).
+- `shield.cs` + `shield.xaml` + `popup.py`: the Time Limit window (WPF) with a
+  quick spring scale-in, the Ignore sheet, the save countdown pill and the
+  5-minute toast. `popup.py` compiles `shield.cs` with Windows' own `csc.exe`
+  into the data folder (once per version of the source) and keeps it running
+  while limits are set (about 75 MB): every popup is a window it opens in
+  about 0.1 s and moves with its app within a few milliseconds (WinEvents).
+  Lines in (`show|...`, `close|id`, `quit`), lines out (`ready`,
+  `a|id|answer`). `limit.ps1` is the same window in PowerShell, one process
+  per popup, used until the shield is built or if it can't be. The blur
+  photos are taken already shrunk (GDI StretchBlt, HALFTONE), and website
+  popups sit over the browser's page (Chromium's page window, or the UIA
+  document).
   `winapi.py` closes apps by posting WM_CLOSE to their windows and, in
   Strict, ending the processes left after 5 seconds.
 - `audio.py`: Windows Core Audio sessions on every output device; programs
@@ -255,6 +266,10 @@ Nook contributors).
 ## Changelog
 
 **1.0.3**
+- A native shield: the Time Limit window is now a small program Screen Time
+  builds on your PC (with the C# compiler that comes with Windows) and keeps
+  ready while you have limits. Popups show in about 0.1 s, follow their
+  window within a few milliseconds, and use about half the memory of before.
 - Instant: Screen Time is now told by Windows the moment you switch apps or
   browser tabs instead of checking every second. The popup shows about a
   third of a second after a limited app or site comes up, and goes away

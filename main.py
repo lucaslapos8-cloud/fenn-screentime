@@ -8,6 +8,7 @@ import datetime
 import os
 import re
 import sys
+import threading
 import time
 import traceback
 
@@ -38,6 +39,9 @@ MEDIA = audio.Media()
 POPUP = popup.Popup(lambda kind, answer, info: app._inbox.put(
     {"type": "limit_answer", "kind": kind, "answer": answer, "info": info}))
 SICONS = sites.SiteIcons(app.data_dir)
+# the native shield is compiled in the background (once per version); until
+# then, or if it can't be built, popups use PowerShell
+threading.Thread(target=lambda: POPUP.attach_shield(popup.build_shield(app.data_dir)), daemon=True).start()
 EVENTS = events.Events(lambda kind, hwnd: app._inbox.put({"type": "win_event", "kind": kind, "hwnd": hwnd}))
 FIRST_RUN = db.load()
 S = db.settings  # mutated in place, never reassigned

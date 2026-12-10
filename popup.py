@@ -1,19 +1,183 @@
 # -*- coding: utf-8 -*-
-"""Screen Time - the "Time Limit" popups (limit.ps1, a WPF window each) as
-child processes. One popup per window: YouTube in Helium and in Chrome each
-get their own. show() returns at once; the answer arrives later through
-on_answer (called on a reader thread; main.py hands it to its own loop).
-No print()."""
+"""Screen Time - the "Time Limit" popups. One popup per window: YouTube in
+Helium and in Chrome each get their own. show() returns at once; the answer
+arrives later through on_answer (called on a reader thread; main.py hands it
+to its own loop). No print().
+
+Two ways to show them:
+  - the native shield (shield.cs): compiled on this PC with the C# compiler
+    that ships with Windows, kept running while limits are set; a popup is a
+    window it opens in a blink and follows within a few milliseconds;
+  - limit.ps1 (PowerShell + WPF), one process per popup: the fallback while
+    the shield is being built, or if it can't be."""
 
 import base64
+import hashlib
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAX_AGE = 300.0  # a stuck window never blocks limits for good
+NO_WINDOW = 0x08000000
+SHIELD_REFS = ["PresentationFramework.dll", "PresentationCore.dll", "WindowsBase.dll", "System.Xaml.dll",
+               "System.Drawing.dll", "System.Windows.Forms.dll", "UIAutomationClient.dll", "UIAutomationTypes.dll"]
+
+
+def build_shield(data_dir):
+    """Compiles shield.cs into <data>/bin/shield-<hash>.exe (once per version
+    of the source) and returns its path, or None when it can't be built."""
+    try:
+        with open(os.path.join(HERE, "shield.cs"), "rb") as f:
+            code = f.read()
+        tag = hashlib.sha1(code + b"|".join(r.encode() for r in SHIELD_REFS)).hexdigest()[:10]
+        bindir = os.path.join(data_dir, "bin")
+        os.makedirs(bindir, exist_ok=True)
+        exe = os.path.join(bindir, "shield-%s.exe" % tag)
+        if os.path.exists(exe):
+            return exe
+        windir = os.environ.get("WINDIR", r"C:\Windows")
+        base = None
+        for fw in ("Framework64", "Framework"):
+            cand = os.path.join(windir, "Microsoft.NET", fw, "v4.0.30319")
+            if os.path.exists(os.path.join(cand, "csc.exe")):
+                base = cand
+                break
+        if base is None:
+            sys.stderr.write("shield: no C# compiler (.NET Framework 4) found, using PowerShell popups\n")
+            return None
+        tmp = os.path.join(bindir, "shield-%s.new.exe" % tag)
+        args = [os.path.join(base, "csc.exe"), "-nologo", "-target:winexe", "-optimize+", "-out:" + tmp,
+                "-lib:" + os.path.join(base, "WPF")] + ["-r:" + r for r in SHIELD_REFS] + [os.path.join(HERE, "shield.cs")]
+        r = subprocess.run(args, capture_output=True, text=True, timeout=180, creationflags=NO_WINDOW, cwd=bindir)
+        if r.returncode != 0 or not os.path.exists(tmp):
+            sys.stderr.write("shield: compile failed, using PowerShell popups\n%s\n" % (r.stdout or "")[-1500:])
+            return None
+        os.replace(tmp, exe)
+        for name in os.listdir(bindir):   # older builds (one still running stays until it ends)
+            if name.startswith("shield-") and name.endswith(".exe") and name != os.path.basename(exe):
+                try:
+                    os.remove(os.path.join(bindir, name))
+                except OSError:
+                    pass
+        return exe
+    except Exception as e:  # never let the shield stop the plugin: PowerShell still works
+        sys.stderr.write("shield: %s\n" % e)
+        return None
+
+
+class Shield(object):
+    """The resident shield.exe: show|... and close|... in, ready and a|<id>|<answer> out."""
+
+    def __init__(self, exe, on_answer):
+        self.exe = exe
+        self.on_answer = on_answer   # (id, kind, answer, info)
+        self.proc = None
+        self.ready = False
+        self.stopping = False
+        self.fails = 0
+        self.lock = threading.Lock()
+        self.pending = {}            # id -> (kind, info)
+        self.next_id = 1
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def usable(self):
+        return self.ready and self.alive()
+
+    def warm(self, want):
+        if want and not self.alive() and self.fails < 5:
+            self.start()
+        elif not want and self.alive() and not self.pending:
+            self.stop()
+
+    def start(self):
+        self.ready = False
+        self.stopping = False
+        try:
+            proc = subprocess.Popen([self.exe, "--parent", str(os.getpid()), "--xaml", os.path.join(HERE, "shield.xaml")],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    creationflags=NO_WINDOW, cwd=HERE, text=True, encoding="utf-8", errors="replace")
+        except OSError:
+            self.fails += 1
+            self.proc = None
+            return
+        self.proc = proc
+        threading.Thread(target=self._read, args=(proc,), daemon=True).start()
+
+    def stop(self):
+        proc, self.proc = self.proc, None
+        self.ready = False
+        self.stopping = True
+        if proc is None:
+            return
+        try:
+            proc.stdin.write("quit\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+        threading.Timer(2.0, lambda: proc.poll() is None and proc.kill()).start()
+
+    def _read(self, proc):
+        try:
+            for line in proc.stdout:
+                line = line.strip()
+                if line == "ready":
+                    if proc is self.proc:
+                        self.ready = True
+                        self.fails = 0
+                elif line.startswith("a|"):
+                    parts = line.split("|", 2)
+                    try:
+                        sid = int(parts[1])
+                    except (ValueError, IndexError):
+                        continue
+                    with self.lock:
+                        item = self.pending.pop(sid, None)
+                    if item is not None:
+                        self.on_answer(sid, item[0], parts[2] if len(parts) > 2 else "exit", item[1])
+        except (OSError, ValueError):
+            pass
+        if proc is self.proc:   # it ended on its own: popups that were up went away unanswered
+            self.ready = False
+            if not self.stopping:
+                self.fails += 1
+            with self.lock:
+                left, self.pending = self.pending, {}
+            for sid, (kind, info) in left.items():
+                self.on_answer(sid, kind, "exit", info)
+
+    def show(self, kind, app_name, accent, dark, hwnd, seconds, info, page):
+        """The popup's id, or None when the shield can't take it now."""
+        if not self.usable():
+            return None
+        with self.lock:
+            sid = self.next_id
+            self.next_id += 1
+            self.pending[sid] = (kind, info)
+        line = "show|%d|%s|%s|%s|%d|%d|%d|%s\n" % (
+            sid, kind, accent, "dark" if dark else "light", int(hwnd or 0), int(seconds), 1 if page else 0,
+            base64.b64encode(app_name.encode("utf-8")).decode("ascii"))
+        try:
+            self.proc.stdin.write(line)
+            self.proc.stdin.flush()
+        except (OSError, ValueError, AttributeError):
+            with self.lock:
+                self.pending.pop(sid, None)
+            return None
+        return sid
+
+    def close(self, sid):
+        try:
+            self.proc.stdin.write("close|%d\n" % sid)
+            self.proc.stdin.flush()
+        except (OSError, ValueError, AttributeError):
+            pass
 
 
 class Popup(object):
@@ -23,6 +187,16 @@ class Popup(object):
         self.open = {}  # proc -> (info, started); toasts aren't kept
         self.spare = None  # a limit.ps1 -Standby, loaded and waiting: popups show at once
         self.spare_after = 0.0  # no new spare until then: its start-up would slow the popup that's opening
+        self.shield = None      # the native shield, once it's built
+
+    def attach_shield(self, exe):
+        if exe:
+            self.shield = Shield(exe, self._shield_answer)
+
+    def _shield_answer(self, sid, kind, answer, info):
+        with self.lock:
+            self.open.pop(("shield", sid), None)
+        self.on_answer(kind, answer, info)
 
     def _spawn(self, extra):
         return subprocess.Popen(
@@ -33,6 +207,10 @@ class Popup(object):
 
     def warm(self, want):
         """Keeps one popup ready while limits are set (want), none otherwise."""
+        if self.shield is not None:
+            self.shield.warm(want)
+            if self.shield.usable():   # the shield is the ready popup: no PowerShell spare needed
+                want = False
         spare = self.spare
         if want and (spare is None or spare.poll() is not None) and time.monotonic() >= self.spare_after:
             try:
@@ -64,6 +242,9 @@ class Popup(object):
             if now - started > MAX_AGE:
                 self._kill(proc)
                 continue
+            if isinstance(proc, tuple):   # a shield popup: its answer removes it
+                out.append((proc, info))
+                continue
             if proc.poll() is not None and now - started > 3:
                 with self.lock:
                     self.open.pop(proc, None)
@@ -84,6 +265,13 @@ class Popup(object):
     def show(self, kind, app_name, accent, dark, hwnd=0, seconds=15, info=None, page=False):
         """kind: ask | strict | save | again | toast. Toasts don't count as popups.
         page: a website's limit, so only the page is covered (tabs stay usable)."""
+        if self.shield is not None:
+            sid = self.shield.show(kind, app_name, accent, dark, hwnd, seconds, info, page)
+            if sid is not None:
+                if kind != "toast":
+                    with self.lock:
+                        self.open[("shield", sid)] = (info or {}, time.monotonic())
+                return
         order = base64.b64encode(json.dumps({
             "kind": kind, "app": app_name, "accent": accent, "theme": "dark" if dark else "light",
             "hwnd": int(hwnd or 0), "seconds": int(seconds), "page": bool(page)}).encode("utf-8")).decode("ascii")
@@ -125,8 +313,16 @@ class Popup(object):
             info = self.open.get(p, ({}, 0))[0]
             if (proc is None or p is proc) and (key is None or info.get("key") == key):
                 self._kill(p)
+        if proc is None and key is None and self.shield is not None:
+            self.shield.stop()   # everything closes: the plugin stops or restarts
 
     def _kill(self, proc):
+        if isinstance(proc, tuple):
+            if self.shield is not None:
+                self.shield.close(proc[1])
+            with self.lock:
+                self.open.pop(proc, None)
+            return
         if proc.poll() is None:
             try:
                 proc.kill()
