@@ -19,6 +19,7 @@ import draw as d
 import audio
 import events
 import icons
+import lock
 import popup
 import sites
 import store
@@ -115,6 +116,9 @@ R.held = {}          # (web key, browser hwnd) -> 0 while its held popup waits f
 R.tabclose = {}      # ("web:<site>", browser hwnd) -> give-up time: close that tab when it is in front
 R.forget_armed = 0.0
 R.strict_pending = False
+R.unlocked_until = 0.0  # monotonic time the passcode's unlock ends (0: locked)
+R.lock_gen = 0          # part of lockable controls' ids: a new one undoes a refused change on screen
+R.pad = None            # the passcode keypad while it's open: {"mode", "digits", "first", "msg", "err"}
 
 canvases = {}
 
@@ -203,6 +207,165 @@ def text_block(text, w, color="dim"):
     return fenn.column([T(line, "small", color) for line in lines], gap=2, align="start")
 
 
+# ------------------------------------------------------------- passcode lock
+
+def locked():
+    """A passcode is set and not unlocked right now: limits can only get stricter."""
+    return bool(S.get("lock")) and time.monotonic() >= R.unlocked_until
+
+
+def L(cid):
+    """The id of a control the lock can refuse: a refusal gives it a new id, so Fenn
+    shows the stored value again instead of what was clicked."""
+    return "%s#%d" % (cid, R.lock_gen)
+
+
+SPAN_RANK = {"today": 0, "7": 1, "30": 2, "always": 3}
+
+
+def loosens(eid, idx, value):
+    """Would this change make the limits easier to get around?"""
+    if eid == "toggle_pause":
+        return not S["paused"]
+    if eid == "pause":
+        return bool(value)
+    if eid == "limit" and R.app_key and isinstance(idx, int) and 0 <= idx < len(LIMIT_CHOICES):
+        cur = S["limits"].get(R.app_key)
+        new = LIMIT_CHOICES[idx]
+        return bool(cur) and (not new or new > cur["min"])
+    if eid == "limit_for" and R.app_key and isinstance(idx, int) and 0 <= idx < len(store.LIMIT_SPANS):
+        cur = S["limits"].get(R.app_key)
+        return bool(cur) and SPAN_RANK.get(store.LIMIT_SPANS[idx], 0) < SPAN_RANK.get(cur.get("span", "always"), 3)
+    if eid == "lmode" and isinstance(idx, int) and 0 <= idx <= 2:
+        return idx < ["notify", "ask", "strict"].index(S["limit_mode"])
+    if eid in ("strict_save", "ignore_app"):
+        return bool(value)
+    if eid in ("sites", "fullscreen", "watching"):
+        return not value
+    if eid == "idle" and isinstance(idx, int) and 0 <= idx < len(IDLE_CHOICES):
+        return IDLE_CHOICES[idx] < S["idle_min"]
+    return eid in ("forget", "wipe")
+
+
+def refuse():
+    R.lock_gen += 1
+    set_notice("Locked: limits can only get stricter. Unlock them in Limits (once a day).")
+    R.notice_top = True   # right where the click was, not under a long page
+
+
+def pad_open(mode, msg=""):
+    R.pad = {"mode": mode, "digits": "", "first": "", "msg": msg, "err": False}
+
+
+def pad_press(k):
+    p = R.pad
+    if p is None:
+        return
+    if k == "cancel":
+        R.pad = None
+        return
+    if k == "back":
+        p["digits"] = p["digits"][:-1]
+        return
+    if len(k) != 1 or not k.isdigit() or len(p["digits"]) >= lock.LENGTH:
+        return
+    lk = S.get("lock")
+    if p["mode"] == "unlock":
+        left = lock.wait_left(lk)
+        if left:
+            p["msg"], p["err"] = "Too many tries. Try again in %s." % lock.fmt_wait(left), True
+            return
+    p["digits"] += k
+    p["msg"], p["err"] = "", False
+    if len(p["digits"]) < lock.LENGTH:
+        return
+    code, p["digits"] = p["digits"], ""
+    if p["mode"] == "set1":
+        p["mode"], p["first"] = "set2", code
+    elif p["mode"] == "set2":
+        if code != p["first"]:
+            p["mode"], p["first"], p["msg"], p["err"] = "set1", "", "They didn't match. Try again.", True
+            return
+        S["lock"] = lock.make(code)
+        R.unlocked_until = 0.0
+        R.pad = None
+        R.lock_gen += 1
+        db.save_settings()
+        set_notice("Passcode set. Limits are locked now; you can unlock them once a day.")
+    elif p["mode"] == "unlock" and lk:
+        if lock.matches(lk, code):
+            lk["fails"], lk["wait"], lk["last"] = 0, 0.0, R.cur_ds
+            R.unlocked_until = time.monotonic() + lock.UNLOCK_MINUTES * 60
+            R.pad = None
+            R.lock_gen += 1
+            db.save_settings()
+        else:
+            lock.wrong(lk)
+            db.save_settings()
+            left = lock.wait_left(lk)
+            p["msg"] = ("Wrong passcode. Try again in %s." % lock.fmt_wait(left)) if left else "Wrong passcode."
+            p["err"] = True
+
+
+def lock_action(act):
+    lk = S.get("lock")
+    if act == "lock_set" and not lk:
+        pad_open("set1")
+    elif act == "lock_unlock" and lk and locked() and lk.get("last") != R.cur_ds:
+        pad_open("unlock")
+    elif act == "lock_now":
+        R.unlocked_until = 0.0
+        R.lock_gen += 1
+    elif act == "lock_change" and lk and not locked():
+        pad_open("set1")
+    elif act == "lock_off" and lk and not locked():
+        S["lock"] = None
+        R.unlocked_until = 0.0
+        db.save_settings()
+        set_notice("The passcode is off. Limits can be changed freely.")
+
+
+def lock_card(w):
+    lk = S.get("lock")
+    is_locked = locked()
+    inner = [fenn.row([fenn.icon("lock" if lk and is_locked else "lock-open", size=18,
+                                 color="accent" if lk else "dim", fill=True),
+                       section_title("Passcode")], gap=8)]
+    if R.pad is not None:
+        p = R.pad
+        title = {"set1": "Enter a new passcode", "set2": "Enter it again",
+                 "unlock": "Enter your passcode"}.get(p["mode"], "")
+        cv = lock.keypad(w - 28, title, p["digits"], p["msg"], app.dark, p["err"])
+        canvases["pad"] = cv
+        inner.append(fenn.canvas(cv.h, cv.shapes, width=cv.w, id="pad", keys=True))
+        inner.append(T("You can also type it with the number keys.", "small", "faint"))
+    elif not lk:
+        inner.append(text_block("Lock your limits with a %d-digit passcode. While they're locked, limits can only "
+                                "get stricter and the Time Limit window has no Ignore Limit button. The passcode "
+                                "unlocks them for %d minutes, once a day." % (lock.LENGTH, lock.UNLOCK_MINUTES),
+                                w - 28))
+        inner.append(fenn.button("lock_set", label="Set passcode", icon="lock"))
+    elif is_locked:
+        if lk.get("last") == R.cur_ds:
+            inner.append(text_block("Limits are locked. Today's unlock is used; you can unlock them again "
+                                    "tomorrow.", w - 28))
+        else:
+            left = lock.wait_left(lk)
+            inner.append(text_block("Limits are locked: they can only get stricter. You can unlock them once a "
+                                    "day, for %d minutes." % lock.UNLOCK_MINUTES, w - 28))
+            if left:
+                inner.append(T("Too many wrong tries. Try again in %s." % lock.fmt_wait(left), "small", "orange"))
+            inner.append(fenn.button("lock_unlock", label="Unlock", icon="lock-open"))
+    else:
+        until = time.time() + max(0.0, R.unlocked_until - time.monotonic())
+        inner.append(text_block("Unlocked until %s: limits can be changed. This was today's unlock."
+                                % store.fmt_clock(until, S["clock24"]), w - 28))
+        inner.append(fenn.row([fenn.button("lock_now", label="Lock now", icon="lock", primary=True),
+                               fenn.button("lock_change", label="Change passcode"),
+                               fenn.button("lock_off", label="Turn off")], gap=8))
+    return fenn.card(inner, padding=14, gap=10)
+
+
 def reg(cv, cid):
     """Register a clickable canvas under its id and return its node."""
     canvases[cid] = cv
@@ -210,6 +373,7 @@ def reg(cv, cid):
 
 
 def set_notice(text, seconds=8.0):
+    R.notice_top = False
     R.notice = text
     R.notice_until = time.monotonic() + seconds
 
@@ -455,7 +619,7 @@ WINDIR = os.environ.get("WINDIR", "C:\\Windows").lower()
 PROTECTED = store.DEFAULT_IGNORED | set(["explorer.exe", "fenn.exe", "python.exe", "pythonw.exe", "py.exe",
                                          "powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe", "taskmgr.exe",
                                          "windowsterminal.exe", "openconsole.exe", "systemsettings.exe"])
-LIMIT_SECONDS = {"strict": 15, "again": 10, "save": 30, "ask": 0}
+LIMIT_SECONDS = {"strict": 15, "again": 10, "save": 30, "ask": 0, "locked": 0}
 
 
 def protected(key):
@@ -545,7 +709,7 @@ def check_limit(day, key, fg, site=None):
 
 def popup_kind(mode, st):
     if mode == "ask":
-        return "ask"
+        return "locked" if locked() else "ask"   # locked: OK only, no "Ignore Limit"
     if st["closed"]:
         return "again"
     return "save" if S["strict_save"] else "strict"
@@ -1465,17 +1629,18 @@ def view_app(w):
     # controls
     kids.append(label_text("Category"))
     kids.append(reg(cat_pills(w, cat), "cats"))
-    kids.append(label_text("Daily limit"))
+    kids.append(label_text("Daily limit  (locked: it can only get stricter)" if locked() and not protected(key)
+                           else "Daily limit"))
     if protected(key):
         kids.append(T("System apps, shells and Fenn can't get a limit: closing them could lock you out of "
                       "Windows.", "small", "dim"))
     else:
         cur = S["limits"].get(key)
-        kids.append(fenn.chips("limit", LIMIT_LABELS,
+        kids.append(fenn.chips(L("limit"), LIMIT_LABELS,
                                nearest_index(LIMIT_CHOICES, cur["min"] if cur else 0)))
         if cur:
             kids.append(label_text("Keep this limit"))
-            kids.append(fenn.chips("limit_for", ["Until I turn it off", "Today", "7 days", "30 days"],
+            kids.append(fenn.chips(L("limit_for"), ["Until I turn it off", "Today", "7 days", "30 days"],
                                    store.LIMIT_SPANS.index(cur.get("span", "always"))))
     if web:
         site = key[4:]
@@ -1486,7 +1651,7 @@ def view_app(w):
         kids.append(fenn.toggle("hide_site", site in set(S["hidden_sites"]), "Hide from the browser's website list"))
         return kids
     kids.append(fenn.toggle("hide_app", key in set(S["hidden"]), "Hide from lists (still counts in totals)"))
-    kids.append(fenn.toggle("ignore_app", key in set(S["ignored"]), "Don't count this app"))
+    kids.append(fenn.toggle(L("ignore_app"), key in set(S["ignored"]), "Don't count this app"))
     if info.get("path") and sites.browser_kind(info["path"]):
         dates, plabel = store.period(R.rng, R.anchor, S["week_start"])
         agg = db.aggregate(dates)
@@ -1596,6 +1761,7 @@ def view_limits(w):
         inner.append(T("Set a daily goal to see your progress here.", "small", "dim"))
     kids.append(fenn.card(inner, padding=14, gap=10))
     kids.append(mode_card(w))
+    kids.append(lock_card(w))
     kids.append(section_title("App limits"))
     limits = S["limits"]
     if limits:
@@ -1626,10 +1792,12 @@ STRICT_ACCEPT = "By turning on Strict you accept this."
 def mode_card(w):
     mode = S["limit_mode"]
     inner = [section_title("When an app reaches its limit"),
-             fenn.chips("lmode", ["Notify", "Ask", "Strict"], ["notify", "ask", "strict"].index(mode)),
-             text_block(MODE_TEXT[mode], w - 28)]
+             fenn.chips(L("lmode"), ["Notify", "Ask", "Strict"], ["notify", "ask", "strict"].index(mode)),
+             text_block(MODE_TEXT[mode] if not (mode == "ask" and locked()) else
+                        "A Time Limit window: OK closes the app the normal way (it can still ask to save). While "
+                        "limits are locked there's no Ignore Limit.", w - 28)]
     if mode == "strict":
-        inner.append(fenn.toggle("strict_save", S["strict_save"],
+        inner.append(fenn.toggle(L("strict_save"), S["strict_save"],
                                  "Give me time to save first (30 s, then 15 s more once)"))
     if R.strict_pending:
         inner += [fenn.divider(),
@@ -1647,11 +1815,11 @@ def mode_card(w):
 def view_settings(w):
     kids = [section_title("Tracking"),
             label_text("Stop counting after no keyboard or mouse input for"),
-            fenn.chips("idle", ["1 min", "2 min", "5 min", "10 min", "15 min", "30 min"],
+            fenn.chips(L("idle"), ["1 min", "2 min", "5 min", "10 min", "15 min", "30 min"],
                        IDLE_CHOICES.index(S["idle_min"])),
-            fenn.toggle("fullscreen", S["fullscreen_active"], "Keep counting during fullscreen video or games"),
-            fenn.toggle("pause", S["paused"], "Pause tracking"),
-            fenn.toggle("watching", S["watching"], "Include apps you watch or listen to in another window"),
+            fenn.toggle(L("fullscreen"), S["fullscreen_active"], "Keep counting during fullscreen video or games"),
+            fenn.toggle(L("pause"), S["paused"], "Pause tracking"),
+            fenn.toggle(L("watching"), S["watching"], "Include apps you watch or listen to in another window"),
             text_block("On: a video or song playing in a window you can see (YouTube in a second window while "
                        "you chat) counts for that app too, and watching without touching the PC counts as "
                        "screen time. Players that are minimized or covered (Spotify in the tray) never count. "
@@ -1674,7 +1842,7 @@ def view_settings(w):
              fenn.toggle("island", S["island"], "Show goal progress ring on Fenn's island"),
              fenn.divider(),
              section_title("Websites"),
-             fenn.toggle("sites", S["sites"], "Track websites in browsers"),
+             fenn.toggle(L("sites"), S["sites"], "Track websites in browsers"),
              fenn.toggle("show_private", S["show_private"], "Show private browsing in lists"),
              text_block("Only the site's name is kept (youtube.com), never the full address or the page. "
                         "Private and incognito windows count as \"Private browsing\" with no sites. "
@@ -1739,7 +1907,10 @@ def build_content(w):
         kids = view_settings(w)
     else:
         kids = view_overview(w)
-    if R.notice:
+    if R.notice and getattr(R, "notice_top", False):
+        kids.insert(0, fenn.row([fenn.icon("lock", size=14, color="orange", fill=True),
+                                 T(R.notice, "small", "orange")], gap=6))
+    elif R.notice:
         kids.append(T(R.notice, "small", "dim"))
     return kids
 
@@ -1909,8 +2080,13 @@ def do_action(act):
     elif act.startswith("cat:") and R.app_key:
         if act[4:] in store.CAT_COLOR:
             db.set_category(R.app_key, act[4:])
+    elif act.startswith("pad:"):
+        pad_press(act[4:])
     elif act == "wipe":
-        wipe_click()
+        if locked():
+            refuse()
+        else:
+            wipe_click()
 
 
 def handle(eid, kind, value):
@@ -1921,8 +2097,19 @@ def handle(eid, kind, value):
         if act:
             do_action(act)
         return
+    if "#" in eid:   # a lockable control: "<id>#<generation>"
+        eid = eid.split("#", 1)[0]
+    if eid == "pad" and isinstance(value, dict) and "key" in value:
+        key = str(value.get("key"))
+        pad_press({"Backspace": "back", "Delete": "back", "Escape": "cancel"}.get(key, key))
+        return
     idx = value.get("index") if isinstance(value, dict) else None
-    if eid == "toggle_pause":
+    if locked() and loosens(eid, idx, value):
+        refuse()
+        return
+    if eid.startswith("lock_"):
+        lock_action(eid)
+    elif eid == "toggle_pause":
         set_paused(not S["paused"])
     elif eid == "pause":
         set_paused(bool(value))
@@ -2174,6 +2361,10 @@ def tick():
             R.armed_until = 0.0
         if R.notice and now > R.notice_until:
             R.notice = ""
+        if R.unlocked_until and now >= R.unlocked_until:   # the unlock ran out
+            R.unlocked_until = 0.0
+            R.lock_gen += 1
+            draw(True)
         finish_kills()
         finish_tab_closes()
         watch_site_popup()

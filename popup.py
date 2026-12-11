@@ -299,7 +299,7 @@ class Popup(object):
         proc.stdin.close()
 
     def show(self, kind, app_name, accent, theme, hwnd=0, seconds=15, info=None, page=False):
-        """kind: ask | strict | save | again | toast. Toasts don't count as popups.
+        """kind: ask | locked (ask without ignoring) | strict | save | again | toast. Toasts don't count as popups.
         page: a website's limit, so only the page is covered (tabs stay usable)."""
         if self.shield is not None:
             sid = self.shield.show(kind, app_name, accent, theme, hwnd, seconds, info, page)

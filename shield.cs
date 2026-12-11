@@ -1172,6 +1172,10 @@ class Popup {
                 step = "ask";
                 ShowCard("You've reached your limit on " + App + ".", "OK", "Ignore Limit", false);
                 break;
+            case "locked":   // Ask, with the passcode lock on: no ignoring
+                step = "ask";
+                ShowCard("You've reached your limit on " + App + ".", "OK", "", false);
+                break;
             case "strict":
                 ShowCard("You've reached your limit on " + App + ". It closes now.", "OK", "", true);
                 StartPhase("strict", Seconds);

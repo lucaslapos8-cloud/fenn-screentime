@@ -541,6 +541,10 @@ function Begin {
             $script:step = "ask"
             Show-Card "You've reached your limit on $App." "OK" "Ignore Limit" $false
         }
+        "locked" {   # Ask, with the passcode lock on: no ignoring
+            $script:step = "ask"
+            Show-Card "You've reached your limit on $App." "OK" "" $false
+        }
         "strict" {
             Show-Card "You've reached your limit on $App. It closes now." "OK" "" $true
             Start-Phase "strict" $Seconds

@@ -70,6 +70,16 @@ your most used apps with their own icons, a daily goal and per-app limits.
     close is force-closed. Strict asks for confirmation before it turns on.
   - **Preview the window** on the Limits page shows the popup without
     closing anything.
+- **Passcode lock** (Limits page): a 4-digit passcode, typed on a keypad
+  (or the number keys) and shown as dots, like on iPhone. While limits are
+  locked they can only get stricter: a new or lower limit, a stricter mode.
+  Raising or removing a limit, letting it expire, a softer mode, pausing
+  tracking, not counting an app, turning website tracking off, a shorter
+  idle limit, deleting history and **Ignore Limit** in the Time Limit window
+  are locked. The passcode unlocks everything for 15 minutes, **once a
+  day**; after five wrong tries in a row the next one has to wait (1, 5, 15
+  minutes, then an hour). There is no way to recover a forgotten passcode in
+  Screen Time.
 
 ## What counts as screen time
 
@@ -120,6 +130,9 @@ Downloads) · **Delete all data** (click twice).
 
 ## Known limits
 
+- The passcode lock is a self-control aid, not parental control: anyone using
+  this Windows account can still close Fenn, remove the plugin, edit its
+  `settings.json` or change the PC's date to get another day's unlock.
 - Apps running as administrator can't be closed by Screen Time (Windows
   doesn't allow it); they get the popup only.
 - System apps, shells (Terminal, PowerShell, Command Prompt), File Explorer
@@ -152,6 +165,8 @@ Downloads) · **Delete all data** (click twice).
 - **No network at all.** The plugin never connects anywhere.
 - Apps: only the program name of the foreground app is used. Keystrokes,
   screenshots and the clipboard are never read.
+- The passcode is never stored: only a salted PBKDF2-SHA256 hash of it, in
+  `settings.json`.
 - Websites (can be switched off): the browser's address bar is read the way
   screen readers do it, and only the site's name (`youtube.com`) is kept;
   the full address, the page title and the page are never stored or passed
@@ -297,6 +312,8 @@ Nook contributors).
   when the next tab is another site. Strict does the same.
 - Settings > Display > Time Limit window: Glass (as before) or Solid, a filled
   card with no see-through. The blurred app behind it stays the same.
+- Passcode lock for limits: locked limits can only get stricter, and the
+  passcode unlocks them once a day for 15 minutes (Limits page).
 - Fixed: pressing OK on a website's last tab could freeze the Time Limit
   window ("not responding") and leave the browser half-closed.
 - Websites in every browser engine: Firefox (also a brand-new one whose
