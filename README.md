@@ -119,8 +119,9 @@ second for it, but only while you are actually using the PC:
 
 **Tracking:** idle limit · keep counting in fullscreen · pause tracking (also
 the pause button in the page header).
-**Display:** week starts on Monday or Sunday · 24-hour clock · accent color
-(Fenn's own or any other).
+**Display:** week starts on Monday or Sunday · 24-hour clock · Time Limit
+window: **Glass**, **Solid** (a filled card) or **Acrylic (test)** · accent
+color (Fenn's own or any other).
 **Alerts:** alert on limits and the goal · goal progress ring on Fenn's island.
 **Websites:** track websites in browsers · show private browsing in lists.
 **Hidden apps:** apps left out of the lists (still counted), with a button to show them again.
@@ -185,7 +186,8 @@ Downloads) · **Delete all data** (click twice).
 - While a Time Limit window is open, it watches the app it covers through
   Windows' own window capture (the one screen recorders use), shrunk to a
   tiny picture on the graphics card, only to draw the live blur. Pictures stay
-  in memory and are never saved or sent.
+  in memory and are never saved or sent. With **Acrylic (test)** there is no
+  capture at all: Windows draws the blur itself.
 
 ## Disclaimer
 
@@ -241,6 +243,16 @@ don't install it, or keep the limit mode on Notify.
   loading), through `SetWinEventHook` on a thread of its own; title events
   are only asked for browsers that were in front. Limits are checked right
   then instead of at the next one-second tick.
+- **Acrylic (test):** Windows 11 22H2+ draws the blur itself
+  (`DWMWA_SYSTEMBACKDROP_TYPE` = transient window acrylic, kept looking active
+  through `WM_NCACTIVATE`, on a WindowChrome frame). No capture, about 3% of a
+  core instead of ~38% over a moving page. A window region would switch the
+  acrylic off, so on websites the window stops short of the browser's tab
+  strips instead of having holes cut in it. Elsewhere it falls back to Glass.
+- `memtrim.py`: every 10 s, the plugin and the programs it started (shield,
+  `browser.ps1`, `media.ps1`) that have been quiet for 30 s give their idle
+  memory back to Windows (`EmptyWorkingSet`; never a shield with a popup up).
+  Windows hands it straight back when they need it.
 - `shield.cs` + `shield.xaml` + `popup.py`: the Time Limit window (WPF) with a
   quick spring scale-in, the Ignore sheet, the save countdown pill and the
   5-minute toast. `popup.py` compiles `shield.cs` with Windows' own `csc.exe`
@@ -296,6 +308,17 @@ MIT, see [LICENSE](LICENSE). `fenn.py` is Fenn's plugin helper (MIT, © The
 Nook contributors).
 
 ## Changelog
+
+**1.0.4**
+- Much lighter while idle: Screen Time and its helper programs give memory
+  they aren't using back to Windows after 30 quiet seconds. In Task Manager
+  it drops from about 165 MB to about 15-20 MB; popups open just as fast.
+- Settings > Display > Time Limit window > **Acrylic (test)**: Windows 11's
+  own live acrylic behind the card, like in Windows' own apps. It uses far
+  less CPU than Glass while the page under it moves. Needs Windows 11 22H2 or
+  later with Transparency effects on (otherwise you get Glass). On websites it
+  stops short of the browser's tab strips instead of leaving holes for them,
+  and the card has no drop shadow.
 
 **1.0.3**
 - A native shield: the Time Limit window is now a small program Screen Time
