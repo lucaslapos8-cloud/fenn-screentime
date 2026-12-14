@@ -160,7 +160,8 @@ class Shield(object):
 
     def show(self, kind, app_name, accent, theme, hwnd, seconds, info, page):
         """The popup's id, or None when the shield can't take it now.
-        theme: dark | light, plus "-solid" for a filled card instead of glass."""
+        theme: dark | light, plus "-solid" for a filled card instead of glass, or "-acrylic"
+        (test) for Windows' own live acrylic behind the card (the PowerShell fallback shows glass)."""
         if not self.usable():
             return None
         with self.lock:

@@ -52,6 +52,7 @@ GAP = 12
 RANGES = ["day", "week", "month"]
 IDLE_CHOICES = [1, 2, 5, 10, 15, 30]
 GOAL_CHOICES = [0, 60, 120, 180, 240, 360, 480]
+POPUP_STYLES = ["glass", "solid", "acrylic"]   # acrylic: a test, Windows 11 22H2+ draws the blur (else glass)
 LIMIT_CHOICES = [0, 15, 30, 60, 120, 180, 240]
 LIMIT_LABELS = ["Off", "15 m", "30 m", "1 h", "2 h", "3 h", "4 h"]
 RETENTION_CHOICES = [90, 365, 0]
@@ -667,7 +668,7 @@ def show_popup(kind, key, hwnd=0, seconds=None, preview=False):
     if key and kind != "toast":
         R.kills.pop(key, None)  # the popup decides now; nothing closes behind its back
     try:
-        theme = ("dark" if app.dark else "light") + ("-solid" if S["popup_style"] == "solid" else "")
+        theme = ("dark" if app.dark else "light") + {"solid": "-solid", "acrylic": "-acrylic"}.get(S["popup_style"], "")
         POPUP.show(kind, name, accent(), theme, hwnd, LIMIT_SECONDS.get(kind, 15) if seconds is None else seconds,
                    {"key": key, "preview": preview, "hwnd": int(hwnd or 0)},
                    page=bool(key and key.startswith("web:")))
@@ -1832,7 +1833,7 @@ def view_settings(w):
             fenn.chips("week_start", ["Mon", "Sun"], 0 if S["week_start"] == 0 else 1),
             fenn.toggle("clock24", S["clock24"], "24-hour clock"),
             label_text("Time Limit window"),
-            fenn.chips("popup_style", ["Glass", "Solid"], 1 if S["popup_style"] == "solid" else 0),
+            fenn.chips("popup_style", ["Glass", "Solid", "Acrylic (test)"], POPUP_STYLES.index(S["popup_style"])),
             label_text("Accent colour")]
     kids.append(reg(d.swatches(w, COLORS, S["color"], app.accent, app.dark), "swatches"))
     kids.append(fenn.text_input("hex%d" % R.hex_gen, accent().upper(), hint="#RRGGBB", width=120))
@@ -2235,8 +2236,8 @@ def handle(eid, kind, value):
     elif eid == "week_start" and idx in (0, 1):
         S["week_start"] = 0 if idx == 0 else 6
         db.save_settings()
-    elif eid == "popup_style" and idx in (0, 1):
-        S["popup_style"] = "solid" if idx == 1 else "glass"
+    elif eid == "popup_style" and idx in (0, 1, 2):
+        S["popup_style"] = POPUP_STYLES[idx]
         db.save_settings()
     elif eid == "clock24":
         S["clock24"] = bool(value)

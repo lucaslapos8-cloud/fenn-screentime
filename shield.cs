@@ -73,6 +73,9 @@ static class Native {
     [DllImport("gdi32.dll")] public static extern int CombineRgn(IntPtr dst, IntPtr a, IntPtr b, int mode);
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT r, int size);
     [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int v, int size);
+    public struct MARGINS { public int L, R, T, B; }
+    [DllImport("dwmapi.dll")] public static extern int DwmExtendFrameIntoClientArea(IntPtr h, ref MARGINS m);
+    [DllImport("user32.dll")] public static extern IntPtr DefWindowProc(IntPtr h, int msg, IntPtr w, IntPtr l);
     [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr h);
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -322,6 +325,17 @@ class Popup {
     public int Id;
     public string Kind, App, Accent;
     public bool Dark, Solid, Page, Preview;   // Solid: a filled card, not glass (the blur behind stays)
+    public bool Acrylic;   // test: Windows draws a live acrylic behind the card (no capture, no photos)
+
+    // Acrylic needs Windows 11 22H2 (build 22621) and Transparency effects on; else glass.
+    public static bool AcrylicOk() {
+        try {
+            object b = Microsoft.Win32.Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber", "0");
+            int build; int.TryParse(Convert.ToString(b), out build);
+            object t = Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 1);
+            return build >= 22621 && !(t is int && (int)t == 0);
+        } catch { return false; }
+    }
     public IntPtr Hwnd;
     public uint Pid;
     public int Seconds;
@@ -399,13 +413,33 @@ class Popup {
                 if (pr.Width >= 200 && pr.Height >= 120) {
                     paged = true;
                     edgeL = e[0] == 0; edgeT = e[1] == 0; edgeR = e[2] == 0; edgeB = e[3] == 0;
-                    result = pr;
+                    result = Acrylic ? AcrylicFit(pr) : pr;
                     return true;
                 }
             }
         }
         result = fr;
         return true;
+    }
+
+    // Acrylic: a window region turns Windows' backdrop off (and brings back an old frame),
+    // so instead of cutting holes the window itself stops short of the browser's tab
+    // panels along the page's sides, and of the 1-pixel edges that reveal hidden panels.
+    Drawing.Rectangle AcrylicFit(Drawing.Rectangle pr) {
+        int L = pr.Left, T = pr.Top, R = pr.Right, B = pr.Bottom;
+        foreach (Drawing.Rectangle t in tabRects) {
+            Drawing.Rectangle x = Drawing.Rectangle.Intersect(t, pr);
+            if (x.Width <= 0 || x.Height <= 0 || (long)x.Width * x.Height > (long)pr.Width * pr.Height / 2) continue;
+            if (x.Height >= pr.Height * 0.6) {   // a vertical tab strip at a side
+                if (x.Left - pr.Left <= 4) L = Math.Max(L, x.Right);
+                else if (pr.Right - x.Right <= 4) R = Math.Min(R, x.Left);
+            } else if (x.Width >= pr.Width * 0.6 && x.Top - pr.Top <= 4) T = Math.Max(T, x.Bottom);
+        }
+        if (edgeL) L = Math.Max(L, pr.Left + 1);
+        if (edgeR) R = Math.Min(R, pr.Right - 1);
+        if (edgeT) T = Math.Max(T, pr.Top + 1);
+        if (R - L < 200 || B - T < 120) return pr;
+        return Drawing.Rectangle.FromLTRB(L, T, R, B);
     }
 
     // The page of a browser window: Chromium's page child window, otherwise
@@ -601,8 +635,17 @@ class Popup {
         foreach (var kv in colors) xaml = xaml.Replace("{" + kv.Key + "}", kv.Value);
         if (glass)   // an ordinary window: resizes and redraws for free
             xaml = xaml.Replace("AllowsTransparency=\"True\" Background=\"Transparent\"",
-                                "AllowsTransparency=\"False\" Background=\"" + (Dark ? "#FF26262A" : "#FFE6E6EA") + "\"");
+                                "AllowsTransparency=\"False\" Background=\"" + (Acrylic ? "Transparent" : Dark ? "#FF26262A" : "#FFE6E6EA") + "\"");
         var w = (Window)XamlReader.Parse(xaml);
+        if (glass && Acrylic) {
+            // Windows draws a system backdrop only behind a window with a frame: the frame's
+            // glass is stretched over the whole window (no caption, no borders, no buttons)
+            w.WindowStyle = WindowStyle.SingleBorderWindow;
+            var chrome = new System.Windows.Shell.WindowChrome();
+            chrome.GlassFrameThickness = new Thickness(-1); chrome.CaptionHeight = 0;
+            chrome.ResizeBorderThickness = new Thickness(0); chrome.UseAeroCaptionButtons = false;
+            System.Windows.Shell.WindowChrome.SetWindowChrome(w, chrome);
+        }
         w.ShowActivated = glass && Kind != "toast";
         w.WindowStartupLocation = WindowStartupLocation.Manual;
         if (!Preview) { new WindowInteropHelper(w).Owner = Hwnd; w.Topmost = false; }   // above the app, hidden with it
@@ -671,6 +714,7 @@ class Popup {
             Native.SetLayeredWindowAttributes(h, 0, 254, 2);             // see FadeAlpha: never 255
             int none = unchecked((int)0xFFFFFFFE);
             Native.DwmSetWindowAttribute(h, 34, ref none, 4);            // no window border
+            if (Acrylic) UseAcrylic(h);
             FitGlass();
         };
         PillWin.SourceInitialized += delegate {
@@ -690,12 +734,17 @@ class Popup {
             chromium = cls.ToString().StartsWith("Chrome_WidgetWin");
             Watch();
             if (Page) WatchTabs();
-            if (Gpu.Init()) {
+            if (!Acrylic && Gpu.Init()) {
                 try { cap = new Gpu.Capture(Hwnd, OnFrame); }
                 catch (Exception e) { Console.Error.WriteLine("capture: " + e.Message); cap = null; }
             }
         }
-        if (cap == null) UsePhoto(Photograph(16, PAD));   // until the first frame / without live capture
+        if (cap == null) UsePhoto(Photograph(16, PAD));   // until the first frame / without live capture (acrylic: the pill's)
+        if (Acrylic) {   // Windows blurs behind the glass: none of our pictures there
+            ((FrameworkElement)Glass.FindName("BlurHost")).Visibility = Visibility.Collapsed;
+            Backdrop.Visibility = Visibility.Collapsed;
+            Card.Effect = null;   // its shadow shows as a square around the card over Windows' backdrop
+        }
         Place();
 
         follow = new DispatcherTimer(); follow.Interval = TimeSpan.FromMilliseconds(100); follow.Tick += OnFollow; follow.Start();
@@ -709,6 +758,27 @@ class Popup {
             };
             Glass.Show();
         }
+    }
+
+    // Windows' own acrylic (DWMSBT_TRANSIENTWINDOW, like Arke's): the compositor blurs whatever
+    // is under the window, live and nearly free. Windows shows it as a flat colour while the
+    // window is inactive; the window says it's always active (WM_NCACTIVATE), so it stays.
+    void UseAcrylic(IntPtr h) {
+        var src = HwndSource.FromHwnd(h);
+        src.CompositionTarget.BackgroundColor = Colors.Transparent;
+        src.AddHook(delegate(IntPtr hw, int msg, IntPtr wp, IntPtr lp, ref bool handled) {
+            if (msg != 0x0086) return IntPtr.Zero;   // WM_NCACTIVATE
+            handled = true;
+            return Native.DefWindowProc(hw, msg, new IntPtr(1), lp);
+        });
+        // the frame without its buttons (Windows would draw a close button on the glass)
+        Native.SetWindowLong(h, -16, Native.GetWindowLong(h, -16) & ~(0x00080000 | 0x00020000 | 0x00010000));   // SYSMENU, MINIMIZEBOX, MAXIMIZEBOX
+        int dark = Dark ? 1 : 0; Native.DwmSetWindowAttribute(h, 20, ref dark, 4);   // DWMWA_USE_IMMERSIVE_DARK_MODE: the acrylic's tint
+        var m = new Native.MARGINS(); m.L = m.R = m.T = m.B = -1;
+        Native.DwmExtendFrameIntoClientArea(h, ref m);
+        int type = 3;   // DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW
+        int hr = Native.DwmSetWindowAttribute(h, 38, ref type, 4);
+        if (hr != 0) Console.Error.WriteLine("acrylic: DWMWA_SYSTEMBACKDROP_TYPE failed 0x" + hr.ToString("X"));
     }
 
     // ---- told, not polling: Windows reports when the app's windows move, resize, show/hide or minimize
@@ -770,6 +840,12 @@ class Popup {
     // browser: hidden tabs and panels slide out); holes where the browser's tab
     // strip lies over it (a panel that slid out, a floating one).
     void Shape(IntPtr h) {
+        if (Acrylic) {   // no region (see AcrylicFit): Windows rounds it, or not
+            int p = square || paged ? 1 : 2;
+            Native.DwmSetWindowAttribute(h, 33, ref p, 4);
+            Native.SetWindowRgn(h, IntPtr.Zero, true);
+            return;
+        }
         int W = tgt.Width, H = tgt.Height, r = (int)Math.Round(8 * dip);
         var holes = new List<Drawing.Rectangle>();
         if (paged) {
@@ -842,7 +918,7 @@ class Popup {
                             if (closing) return;
                             tabRects = rects;
                             IntPtr gh = new WindowInteropHelper(Glass).Handle;
-                            if (gh != IntPtr.Zero && hasArea) Shape(gh);
+                            if (gh != IntPtr.Zero && hasArea) { if (Acrylic) Refit(); else Shape(gh); }
                         }));
                     }
                 } catch {
@@ -1026,12 +1102,27 @@ class Popup {
             var ease = new CubicEase(); ease.EasingMode = EasingMode.EaseInOut;
             sharpBlur.BeginAnimation(System.Windows.Media.Effects.BlurEffect.RadiusProperty, Anim(0, BLUR, 320, ease));
             Sharp.BeginAnimation(UIElement.OpacityProperty, Anim(Sharp.Opacity, 0, 340, ease));
-            Dim.BeginAnimation(UIElement.OpacityProperty, Anim(0, 1, 300, ease));
+            if (!Acrylic) Dim.BeginAnimation(UIElement.OpacityProperty, Anim(0, 1, 300, ease));
         };
         CompositionTarget.Rendering += onRender;
     }
     void BlurOut(EventHandler done) {
-        BitmapSource shot = SharpShot();
+        IntPtr gh = new WindowInteropHelper(Glass).Handle;
+        if (Acrylic && cap == null && gh != IntPtr.Zero && Glass.IsVisible && Native.SetWindowDisplayAffinity(gh, 0x11)) {
+            // the screen under the glass without the glass (hidden from capture for a moment)
+            var t = new DispatcherTimer(); t.Interval = TimeSpan.FromMilliseconds(50);
+            t.Tick += delegate {
+                t.Stop();
+                BitmapSource s = closing ? null : SharpShot();
+                Native.SetWindowDisplayAffinity(gh, 0);
+                BlurOutWith(s, done);
+            };
+            t.Start();
+            return;
+        }
+        BlurOutWith(SharpShot(), done);
+    }
+    void BlurOutWith(BitmapSource shot, EventHandler done) {
         var ease = new CubicEase(); ease.EasingMode = EasingMode.EaseInOut;
         var last = Anim(Sharp.Opacity, 1, 260, ease);
         if (done != null) last.Completed += done;
@@ -1201,7 +1292,7 @@ class Popup {
         DateTime t = DateTime.Now;
         if (t >= nextPoll) Refit();
         if (paged && !Preview && glassOn && !answered && !held) BrowserHover();
-        if (cap == null && !shooting && t >= nextShot && !Preview && !answered && glassOn && AppInFront()) {
+        if (cap == null && !Acrylic && !shooting && t >= nextShot && !Preview && !answered && glassOn && AppInFront()) {
             nextShot = t.AddSeconds(1);
             RefreshPhoto();
         }
@@ -1325,6 +1416,7 @@ static class Program {
         var pop = new Popup();
         try {
             pop.Id = int.Parse(f[1]); pop.Kind = f[2]; pop.Accent = f[3]; pop.Dark = !f[4].StartsWith("light"); pop.Solid = f[4].EndsWith("-solid");
+            pop.Acrylic = f[4].EndsWith("-acrylic") && Popup.AcrylicOk();
             pop.Hwnd = new IntPtr(long.Parse(f[5])); pop.Seconds = int.Parse(f[6]); pop.Page = f[7] == "1";
             pop.App = Encoding.UTF8.GetString(Convert.FromBase64String(f[8]));
             popups.Add(pop);
