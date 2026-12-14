@@ -20,6 +20,7 @@ import audio
 import events
 import icons
 import lock
+import memtrim
 import popup
 import sites
 import store
@@ -2483,6 +2484,7 @@ app.every(1, tick)
 app.every(0.25, fast_tick)
 app.every(0.04, reask_tick)
 app.every(2, reload_check)
+memtrim.start(POPUP.showing_pids)  # idle helpers (shield, browser.ps1, media.ps1) give their memory back
 
 if __name__ == "__main__":
     app.run()

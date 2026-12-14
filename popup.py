@@ -213,6 +213,20 @@ class Popup(object):
         if exe:
             self.shield = Shield(exe, self._shield_answer)
 
+    def showing_pids(self):
+        """Programs with a Time Limit window up right now (memtrim leaves them alone)."""
+        with self.lock:
+            keys = list(self.open)
+        pids = set()
+        for k in keys:
+            if isinstance(k, tuple):
+                sh = self.shield
+                if sh is not None and sh.proc is not None:
+                    pids.add(sh.proc.pid)
+            elif getattr(k, "pid", None):
+                pids.add(k.pid)
+        return pids
+
     def _shield_answer(self, sid, kind, answer, info, held=False):
         if held:   # a website's popup stays up while its tab closes
             info = dict(info or {}, held=True)
